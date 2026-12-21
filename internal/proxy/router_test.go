@@ -1,6 +1,9 @@
 package proxy
 
 import (
+	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -143,5 +146,29 @@ func TestGetReturns502OnlyForTransportErrors(t *testing.T) {
 
 	if rec.Code != http.StatusBadGateway {
 		t.Fatalf("status = %d, want 502 for all-unreachable upstreams", rec.Code)
+	}
+}
+
+func TestIsCompletedCancel(t *testing.T) {
+	cases := []struct {
+		name          string
+		err           error
+		written       int64
+		contentLength int64
+		want          bool
+	}{
+		{"all bytes written and canceled", context.Canceled, 100, 100, true},
+		{"wrapped cancel after completion", fmt.Errorf("read: %w", context.Canceled), 100, 100, true},
+		{"empty body canceled", context.Canceled, 0, 0, true},
+		{"truncated before cancel", context.Canceled, 50, 100, false},
+		{"unknown content length", context.Canceled, 100, -1, false},
+		{"non-cancel error after completion", io.ErrUnexpectedEOF, 100, 100, false},
+		{"deadline exceeded is not client cancel", context.DeadlineExceeded, 100, 100, false},
+	}
+	for _, c := range cases {
+		if got := isCompletedCancel(c.err, c.written, c.contentLength); got != c.want {
+			t.Errorf("%s: isCompletedCancel(%v, %d, %d) = %v, want %v",
+				c.name, c.err, c.written, c.contentLength, got, c.want)
+		}
 	}
 }

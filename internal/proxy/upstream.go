@@ -6,6 +6,7 @@ package proxy
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -176,7 +177,7 @@ func (u *Upstream) Forward(ctx context.Context, w http.ResponseWriter, inReq *ht
 
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	if n, err := io.Copy(w, resp.Body); err != nil && !isCompletedCancel(err, n, resp.ContentLength) {
 		log.Printf("download [%s %s -> %s]: stream interrupted: %v", inReq.Method, inReq.URL.Path, u.Name(), err)
 	}
 	return true, resp.StatusCode
@@ -210,7 +211,7 @@ func (u *Upstream) Relay(ctx context.Context, w http.ResponseWriter, inReq *http
 	defer resp.Body.Close()
 	copyHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	if n, err := io.Copy(w, resp.Body); err != nil && !isCompletedCancel(err, n, resp.ContentLength) {
 		log.Printf("relay [%s %s -> %s]: stream interrupted: %v", inReq.Method, inReq.URL.Path, u.Name(), err)
 	}
 	return resp.StatusCode
@@ -358,6 +359,15 @@ func applyProxy(tr *http.Transport, proxyURL string) error {
 		return fmt.Errorf("unsupported proxy scheme %q (use http, https, socks5 or socks5h)", u.Scheme)
 	}
 	return nil
+}
+
+// isCompletedCancel reports whether io.Copy ended with context.Canceled only
+// after every declared Content-Length byte had already been written to w. This
+// happens routinely behind reverse proxies (e.g. nginx HTTP/1.0) that close the
+// upstream connection as soon as Content-Length bytes arrive, canceling
+// req.Context() before an HTTP/2 upstream's trailing END_STREAM frame arrives.
+func isCompletedCancel(err error, written, contentLength int64) bool {
+	return contentLength >= 0 && written == contentLength && errors.Is(err, context.Canceled)
 }
 
 func schemeOf(rawURL string) string {
