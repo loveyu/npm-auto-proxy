@@ -95,7 +95,7 @@ func (u *Upstream) Check(timeout time.Duration) error {
 	}
 	resp, err := u.forwardClient.Do(req)
 	if err != nil {
-		return err
+		return redactURLError(err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
@@ -123,7 +123,7 @@ func (u *Upstream) Head(ctx context.Context, path, rawPath, rawQuery string) (in
 	req.Host = u.base.Host
 	resp, err := u.headClient.Do(req)
 	if err != nil {
-		return 0, err
+		return 0, redactURLError(err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
@@ -131,7 +131,9 @@ func (u *Upstream) Head(ctx context.Context, path, rawPath, rawQuery string) (in
 }
 
 // Forward streams the request body to the upstream and the upstream response to
-// the client. It returns (committed, complete, status):
+// the client. routePrefix is the stripped route prefix (e.g. "/npmjs/") to
+// re-attach when rewriting metadata tarball URLs, or "" if no prefix was stripped.
+// It returns (committed, complete, status):
 //   - committed=true, complete=true, status<400: full successful response written to w
 //     (safe for callers to commit to permanent cache).
 //   - committed=true, complete=false: headers/partial body or relayed error written to w
@@ -142,7 +144,7 @@ func (u *Upstream) Head(ctx context.Context, path, rawPath, rawQuery string) (in
 //
 // When relayErrors is true (single-candidate GET), definitive >=400 responses are
 // streamed directly on the first request without a second Relay round-trip.
-func (u *Upstream) Forward(ctx context.Context, w http.ResponseWriter, inReq *http.Request, path, rawPath string, relayErrors bool) (committed bool, complete bool, status int) {
+func (u *Upstream) Forward(ctx context.Context, w http.ResponseWriter, inReq *http.Request, path, rawPath, routePrefix string, relayErrors bool) (committed bool, complete bool, status int) {
 	outReq := inReq.Clone(ctx)
 	outReq.URL.Scheme = u.base.Scheme
 	outReq.URL.Host = u.base.Host
@@ -165,7 +167,7 @@ func (u *Upstream) Forward(ctx context.Context, w http.ResponseWriter, inReq *ht
 
 	resp, err := u.forwardClient.Do(outReq)
 	if err != nil {
-		log.Printf("download [%s %s -> %s]: %v", inReq.Method, inReq.URL.Path, u.Name(), err)
+		log.Printf("download [%s %s -> %s]: %v", inReq.Method, inReq.URL.Path, u.Name(), redactURLError(err))
 		return false, false, 0
 	}
 	defer resp.Body.Close()
@@ -189,7 +191,7 @@ func (u *Upstream) Forward(ctx context.Context, w http.ResponseWriter, inReq *ht
 	// caches fetch tarballs through this proxy. Tarballs and other responses
 	// stream through untouched.
 	if rewriteMetadata {
-		if u.serveRewrittenMetadata(w, inReq, resp) {
+		if u.serveRewrittenMetadata(w, inReq, resp, routePrefix) {
 			return true, false, resp.StatusCode
 		}
 		return false, false, 0
@@ -225,7 +227,7 @@ func (u *Upstream) Relay(ctx context.Context, w http.ResponseWriter, inReq *http
 
 	resp, err := u.forwardClient.Do(outReq)
 	if err != nil {
-		log.Printf("relay [%s %s -> %s]: %v", inReq.Method, inReq.URL.Path, u.Name(), err)
+		log.Printf("relay [%s %s -> %s]: %v", inReq.Method, inReq.URL.Path, u.Name(), redactURLError(err))
 		return 0
 	}
 	defer resp.Body.Close()
@@ -244,7 +246,7 @@ func (u *Upstream) Relay(ctx context.Context, w http.ResponseWriter, inReq *http
 // maxMetadataBytes are streamed through verbatim without truncation. A read
 // error before committing headers returns false with zero bytes written so the
 // caller can fall back to another upstream.
-func (u *Upstream) serveRewrittenMetadata(w http.ResponseWriter, inReq *http.Request, resp *http.Response) bool {
+func (u *Upstream) serveRewrittenMetadata(w http.ResponseWriter, inReq *http.Request, resp *http.Response, routePrefix string) bool {
 	if resp.StatusCode == http.StatusNotModified {
 		h := w.Header()
 		copyResponseHeaders(h, resp.Header)
@@ -277,7 +279,11 @@ func (u *Upstream) serveRewrittenMetadata(w http.ResponseWriter, inReq *http.Req
 		return true
 	}
 
-	rewritten := rewriteTarballs(body, rewriteBaseURL(inReq, u.rewriteExternal))
+	targetBase := rewriteBaseURL(inReq, u.rewriteExternal)
+	if rp := strings.TrimRight(routePrefix, "/"); rp != "" {
+		targetBase += rp
+	}
+	rewritten := rewriteTarballs(body, targetBase, u.base.Path)
 	out := body
 	if rewritten != nil {
 		out = rewritten
@@ -401,6 +407,23 @@ func schemeOf(rawURL string) string {
 		return "?"
 	}
 	return u.Scheme
+}
+
+// redactURLError strips userinfo and query parameters from *url.Error URLs so
+// credentials and signed query tokens never leak into logs.
+func redactURLError(err error) error {
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		return err
+	}
+	safeURL := ue.URL
+	if u, perr := url.Parse(ue.URL); perr == nil {
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		safeURL = u.String()
+	}
+	return fmt.Errorf("%s %q: %w", ue.Op, safeURL, ue.Err)
 }
 
 // copyResponseHeaders copies upstream headers to dst while stripping RFC 9110

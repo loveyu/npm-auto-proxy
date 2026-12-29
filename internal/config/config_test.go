@@ -103,6 +103,53 @@ func TestResponseHeaderTimeoutDefaultAndOverride(t *testing.T) {
 	}
 }
 
+func TestCacheReadDirsDeduplicatesAndURLValidationRedacts(t *testing.T) {
+	path := writeTempConfig(t, `
+cache:
+  directories:
+    - path: /tmp/dup-cache
+      type: read
+    - path: /tmp/dup-cache
+      type: write
+upstreams:
+  - name: a
+    url: https://example.com
+    resolve: "::1"
+routes:
+  - prefix: /
+    upstream: a
+`)
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := len(cfg.CacheReadDirs()); got != 1 {
+		t.Errorf("CacheReadDirs len = %d, want 1 (deduplicated)", got)
+	}
+
+	badPath := writeTempConfig(t, "upstreams: [{name: a, url: \"ftp://alice:supersecret@host/repo?token=tok\"}]\nroutes: [{prefix: /, upstream: a}]\n")
+	_, err = Load(badPath)
+	if err == nil {
+		t.Fatal("expected error for ftp upstream")
+	}
+	if containsAny(err.Error(), "supersecret", "tok") {
+		t.Errorf("validation error leaked credentials: %v", err)
+	}
+}
+
+func containsAny(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if len(sub) > 0 && len(s) >= len(sub) {
+			for i := 0; i <= len(s)-len(sub); i++ {
+				if s[i:i+len(sub)] == sub {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func TestRewriteConfigValidation(t *testing.T) {
 	base := "upstreams: [{name: a, url: https://x}]\nroutes: [{prefix: /, upstream: a}]\n"
 	cases := []struct {

@@ -315,7 +315,13 @@ func validateDuration(field, raw string) error {
 func validateHTTPURL(field, raw string) error {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("%s %q: must be an absolute http/https URL", field, raw)
+		safe := raw
+		if u != nil {
+			u.User = nil
+			u.RawQuery = ""
+			safe = u.String()
+		}
+		return fmt.Errorf("%s %q: must be an absolute http/https URL", field, safe)
 	}
 	return nil
 }
@@ -352,14 +358,19 @@ func (c *Config) RewriteEnabled() bool { return c.Rewrite.Enabled }
 // RewriteExternalURL returns the explicit rewrite base URL, or "" to derive per request.
 func (c *Config) RewriteExternalURL() string { return c.Rewrite.ExternalURL }
 
-// CacheReadDirs returns every cache directory that can serve reads (all of them,
-// in configured order — write directories read as well), or nil if caching is off.
+// CacheReadDirs returns every unique cache directory that can serve reads (in
+// configured order — write directories read as well), or nil if caching is off.
 func (c *Config) CacheReadDirs() []string {
 	if len(c.Cache.Directories) == 0 {
 		return nil
 	}
+	seen := make(map[string]bool, len(c.Cache.Directories))
 	out := make([]string, 0, len(c.Cache.Directories))
 	for _, d := range c.Cache.Directories {
+		if seen[d.Path] {
+			continue
+		}
+		seen[d.Path] = true
 		out = append(out, d.Path)
 	}
 	return out

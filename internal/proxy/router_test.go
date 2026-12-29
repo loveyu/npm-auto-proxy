@@ -460,3 +460,237 @@ func TestResponseHeaderTimeoutTriggersFallback(t *testing.T) {
 		t.Errorf("fallback took too long: %v", time.Since(start))
 	}
 }
+
+// A stripPrefix route without a trailing slash (e.g. "/npm") must enforce a
+// path segment boundary so "/npm-pkg" falls through to "/" instead of stripping
+// into "-pkg", while a non-stripPrefix route ("/zzc-") still matches prefix.
+func TestRoutePrefixBoundaryForStripPrefix(t *testing.T) {
+	var seenA, seenB, seenC []string
+	mkSrv := func(dst *[]string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*dst = append(*dst, r.URL.Path)
+			w.WriteHeader(http.StatusOK)
+		}))
+	}
+	srvA := mkSrv(&seenA)
+	defer srvA.Close()
+	srvB := mkSrv(&seenB)
+	defer srvB.Close()
+	srvC := mkSrv(&seenC)
+	defer srvC.Close()
+
+	cfg := &config.Config{
+		Upstreams: []config.Upstream{
+			{Name: "a", URL: srvA.URL},
+			{Name: "b", URL: srvB.URL},
+			{Name: "c", URL: srvC.URL},
+		},
+		Routes: []config.Route{
+			{Prefix: "/zzc-", Upstreams: []string{"c"}, StripPrefix: false},
+			{Prefix: "/npm", Upstreams: []string{"a"}, StripPrefix: true},
+			{Prefix: "/", Upstreams: []string{"b"}, StripPrefix: false},
+		},
+	}
+	r, err := NewRouter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/npm/lodash", nil))
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/npm-pkg", nil))
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/zzc-gopage", nil))
+
+	if len(seenA) != 1 || seenA[0] != "/lodash" {
+		t.Errorf("route /npm saw %v, want [/lodash]", seenA)
+	}
+	if len(seenB) != 1 || seenB[0] != "/npm-pkg" {
+		t.Errorf("catch-all / saw %v, want [/npm-pkg]", seenB)
+	}
+	if len(seenC) != 1 || seenC[0] != "/zzc-gopage" {
+		t.Errorf("non-strip /zzc- saw %v, want [/zzc-gopage]", seenC)
+	}
+}
+
+// redactURLError must strip both userinfo and query tokens from *url.Error.
+func TestRedactURLError(t *testing.T) {
+	uErr := &url.Error{
+		Op:  "Get",
+		URL: "https://alice:topsecret@registry.example.com/pkg?token=secret123",
+		Err: io.EOF,
+	}
+	got := redactURLError(uErr).Error()
+	if strings.Contains(got, "topsecret") || strings.Contains(got, "secret123") {
+		t.Errorf("redactURLError leaked sensitive info: %q", got)
+	}
+	if !strings.Contains(got, "https://registry.example.com/pkg") {
+		t.Errorf("redactURLError lost base path: %q", got)
+	}
+}
+
+// End-to-end test against a real local SOCKS5 proxy supporting RFC 1929
+// username/password authentication.
+func TestSOCKS5ProxyWithAuthEndToEnd(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("via-socks5:" + r.URL.Path))
+	}))
+	defer target.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	var authed int32
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go handleMinimalSOCKS5(c, "user1", "pass1", &authed)
+		}
+	}()
+
+	cfg := &config.Config{
+		Upstreams: []config.Upstream{{
+			Name: "s5",
+			URL:  target.URL,
+			Proxy: config.ProxyConfig{
+				Enabled: true,
+				URL:     "socks5://user1:pass1@" + ln.Addr().String(),
+			},
+		}},
+		Routes: []config.Route{{Prefix: "/", Upstreams: []string{"s5"}}},
+	}
+	r, err := NewRouter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/lodash", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "via-socks5:/lodash" {
+		t.Fatalf("status=%d body=%q, want 200 via-socks5:/lodash", rec.Code, rec.Body.String())
+	}
+	if atomic.LoadInt32(&authed) < 1 {
+		t.Error("expected SOCKS5 proxy authentication to be invoked")
+	}
+}
+
+func handleMinimalSOCKS5(c net.Conn, wantUser, wantPass string, authed *int32) {
+	defer c.Close()
+	buf := make([]byte, 512)
+	// Greeting: VER NMETHODS METHODS...
+	if _, err := io.ReadFull(c, buf[:2]); err != nil || buf[0] != 5 {
+		return
+	}
+	nMethods := int(buf[1])
+	if _, err := io.ReadFull(c, buf[:nMethods]); err != nil {
+		return
+	}
+	// Select username/password auth (0x02).
+	_, _ = c.Write([]byte{5, 2})
+
+	// RFC 1929 subnegotiation: VER ULEN UNAME PLEN PASSWD
+	if _, err := io.ReadFull(c, buf[:2]); err != nil || buf[0] != 1 {
+		return
+	}
+	uLen := int(buf[1])
+	if _, err := io.ReadFull(c, buf[:uLen+1]); err != nil {
+		return
+	}
+	user := string(buf[:uLen])
+	pLen := int(buf[uLen])
+	if _, err := io.ReadFull(c, buf[:pLen]); err != nil {
+		return
+	}
+	pass := string(buf[:pLen])
+	if user != wantUser || pass != wantPass {
+		_, _ = c.Write([]byte{1, 1})
+		return
+	}
+	atomic.AddInt32(authed, 1)
+	_, _ = c.Write([]byte{1, 0})
+
+	// CONNECT request: VER CMD RSV ATYP DST.ADDR DST.PORT
+	if _, err := io.ReadFull(c, buf[:4]); err != nil || buf[1] != 1 {
+		return
+	}
+	var host string
+	switch buf[3] {
+	case 1: // IPv4
+		if _, err := io.ReadFull(c, buf[:4]); err != nil {
+			return
+		}
+		host = net.IP(buf[:4]).String()
+	case 3: // Domain
+		if _, err := io.ReadFull(c, buf[:1]); err != nil {
+			return
+		}
+		dLen := int(buf[0])
+		if _, err := io.ReadFull(c, buf[:dLen]); err != nil {
+			return
+		}
+		host = string(buf[:dLen])
+	default:
+		return
+	}
+	if _, err := io.ReadFull(c, buf[:2]); err != nil {
+		return
+	}
+	port := int(buf[0])<<8 | int(buf[1])
+	dst, err := net.DialTimeout("tcp", fmt.Sprintf("%s:%d", host, port), 2*time.Second)
+	if err != nil {
+		return
+	}
+	defer dst.Close()
+
+	// Reply: succeeded
+	_, _ = c.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
+	go func() {
+		_, _ = io.Copy(dst, c)
+		if tc, ok := dst.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	_, _ = io.Copy(c, dst)
+}
+
+// Verify IPv6 fixed-IP resolve works when IPv6 loopback is available.
+func TestResolveIPv6Loopback(t *testing.T) {
+	ln, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	srv := &httptest.Server{
+		Listener: ln,
+		Config: &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("ipv6-ok:" + r.Host))
+		})},
+	}
+	srv.Start()
+	defer srv.Close()
+
+	_, port, _ := net.SplitHostPort(ln.Addr().String())
+	cfg := &config.Config{
+		Upstreams: []config.Upstream{{
+			Name:    "v6",
+			URL:     "http://registry.ipv6.test:" + port,
+			Resolve: "::1",
+		}},
+		Routes: []config.Route{{Prefix: "/", Upstreams: []string{"v6"}}},
+	}
+	r, err := NewRouter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/pkg", nil))
+	if rec.Code != http.StatusOK || rec.Body.String() != "ipv6-ok:registry.ipv6.test:"+port {
+		t.Fatalf("status=%d body=%q", rec.Code, rec.Body.String())
+	}
+}

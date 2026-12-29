@@ -407,3 +407,97 @@ func TestForwardDynamicRewriteSetsVaryHeader(t *testing.T) {
 		}
 	}
 }
+
+// End-to-end verification that rewritten tarball URLs work when:
+//  1. the route uses stripPrefix: true (tarball URL retains the route prefix), and
+//  2. the upstream URL has a base path (e.g. Nexus "/repository/npm-group"), so
+//     the upstream base path is not duplicated when downloading the tarball.
+func TestForwardRewriteRoundTripWithStripPrefixAndUpstreamBasePath(t *testing.T) {
+	var baseURL string
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repository/npm-group/pkg":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"name":"pkg","versions":{"1.0.0":{"dist":{"tarball":"`+baseURL+`/repository/npm-group/pkg/-/pkg-1.0.0.tgz"}}}}`)
+		case "/repository/npm-group/pkg/-/pkg-1.0.0.tgz":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, "tarball-ok")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+	baseURL = backend.URL
+
+	cfg := &config.Config{
+		Rewrite:   config.RewriteConfig{Enabled: true},
+		Upstreams: []config.Upstream{{Name: "nexus", URL: backend.URL + "/repository/npm-group"}},
+		Routes:    []config.Route{{Prefix: "/npmjs/", Upstreams: []string{"nexus"}, StripPrefix: true}},
+	}
+	r, err := NewRouter(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/npmjs/pkg", nil)
+	req.Host = "127.0.0.1:48180"
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("metadata status = %d, want 200", rec.Code)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+	tb := doc["versions"].(map[string]any)["1.0.0"].(map[string]any)["dist"].(map[string]any)["tarball"].(string)
+	want := "http://127.0.0.1:48180/npmjs/pkg/-/pkg-1.0.0.tgz"
+	if tb != want {
+		t.Fatalf("rewritten tarball = %q, want %q", tb, want)
+	}
+
+	// Follow the rewritten tarball URL back through the proxy.
+	tbReq := httptest.NewRequest(http.MethodGet, "/npmjs/pkg/-/pkg-1.0.0.tgz", nil)
+	tbRec := httptest.NewRecorder()
+	r.ServeHTTP(tbRec, tbReq)
+	if tbRec.Code != http.StatusOK || tbRec.Body.String() != "tarball-ok" {
+		t.Fatalf("tarball round-trip: status=%d body=%q, want 200 tarball-ok", tbRec.Code, tbRec.Body.String())
+	}
+}
+
+func BenchmarkRewriteTarballsLargeManifest(b *testing.B) {
+	versions := make(map[string]any, 300)
+	bigReadme := string(bytes.Repeat([]byte("documentation line\n"), 200))
+	for i := 0; i < 300; i++ {
+		ver := "1.0." + strconv.Itoa(i)
+		versions[ver] = map[string]any{
+			"name":         "big-pkg",
+			"version":      ver,
+			"readme":       bigReadme,
+			"dependencies": map[string]string{"a": "^1.0.0", "b": "^2.0.0", "c": "^3.0.0"},
+			"dist": map[string]any{
+				"tarball": "https://registry.npmjs.org/big-pkg/-/big-pkg-" + ver + ".tgz",
+				"shasum":  "deadbeef",
+			},
+		}
+	}
+	body, err := json.Marshal(map[string]any{
+		"name":     "big-pkg",
+		"readme":   bigReadme,
+		"versions": versions,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		out := rewriteTarballs(body, "http://127.0.0.1:48180")
+		if len(out) == 0 {
+			b.Fatal("expected rewritten output")
+		}
+	}
+}

@@ -1,5 +1,6 @@
 #!/bin/bash
-set -e
+set -euo pipefail
+cd "$(dirname "$0")"
 
 VERSION="${1:-dev}"
 BINARY="npm-auto-proxy"

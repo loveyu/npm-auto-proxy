@@ -49,7 +49,7 @@ func NewRouter(cfg *config.Config) (*Router, error) {
 			return nil, fmt.Errorf("upstream %q: %w", cfg.Upstreams[i].Name, err)
 		}
 		built[u.Name()] = u
-		log.Printf("upstream %q -> %s (priority=%d)", u.Name(), u.BaseURL().String(), u.Priority())
+		log.Printf("upstream %q -> %s (priority=%d)", u.Name(), u.BaseURL().Redacted(), u.Priority())
 	}
 
 	routes := make([]compiledRoute, 0, len(cfg.Routes))
@@ -115,8 +115,9 @@ func (r *Router) Upstreams() []*Upstream {
 // ServeHTTP dispatches the request to the first matching route's strategy.
 func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	start := time.Now()
-	for _, cr := range r.routes {
-		if strings.HasPrefix(req.URL.Path, cr.prefix) {
+	for i := range r.routes {
+		cr := &r.routes[i]
+		if cr.matches(req.URL.Path) {
 			r.debugf(">> %s %s: route %q (candidates=%v, stripPrefix=%v)",
 				req.Method, req.URL.Path, cr.prefix, upstreamNames(cr.upstreams), cr.stripPrefix)
 			info := &requestInfo{}
@@ -129,10 +130,24 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	http.NotFound(w, req)
 }
 
+// matches reports whether reqPath matches this route prefix. When stripPrefix
+// is enabled and prefix lacks a trailing slash (e.g. "/npm"), it enforces a
+// segment boundary so "/npm-pkg" is not stripped into "-pkg".
+func (cr *compiledRoute) matches(reqPath string) bool {
+	if !cr.stripPrefix || cr.prefix == "/" || strings.HasSuffix(cr.prefix, "/") {
+		return strings.HasPrefix(reqPath, cr.prefix)
+	}
+	return reqPath == cr.prefix || strings.HasPrefix(reqPath, cr.prefix+"/")
+}
+
 // serve applies the racing/fallback strategy for this route.
 func (cr *compiledRoute) serve(w http.ResponseWriter, req *http.Request, r *Router, info *requestInfo) {
 	path := cr.strip(req.URL.Path)
 	rawPath := cr.stripRaw(req.URL.RawPath)
+	routePrefix := ""
+	if cr.stripPrefix {
+		routePrefix = cr.prefix
+	}
 	candidates := cr.upstreams
 
 	// Non-GET: request bodies can only be consumed once, so there is no race or
@@ -190,7 +205,7 @@ func (cr *compiledRoute) serve(w http.ResponseWriter, req *http.Request, r *Rout
 	// responses are relayed in the same round-trip (relayErrors=true) without a
 	// second upstream fetch.
 	if len(candidates) == 1 {
-		committed, complete, status := candidates[0].Forward(req.Context(), ww, req, path, rawPath, true)
+		committed, complete, status := candidates[0].Forward(req.Context(), ww, req, path, rawPath, routePrefix, true)
 		if committed {
 			if finalize != nil {
 				finalize(complete)
@@ -240,7 +255,7 @@ func (cr *compiledRoute) serve(w http.ResponseWriter, req *http.Request, r *Rout
 			info.upstream = "canceled"
 			return
 		}
-		committed, complete, status := u.Forward(req.Context(), ww, req, path, rawPath, false)
+		committed, complete, status := u.Forward(req.Context(), ww, req, path, rawPath, routePrefix, false)
 		if committed {
 			if finalize != nil {
 				finalize(complete)

@@ -297,3 +297,51 @@ func TestAcquireReadOnlyNoLockAndCancelableWait(t *testing.T) {
 		t.Fatalf("canceled Acquire = (non-nil=%v, %v), want (false, false)", rel2 != nil, ok2)
 	}
 }
+
+func TestOpenHitSkipsZeroByteAndTruncatedRejectsMalformedCL(t *testing.T) {
+	dir := t.TempDir()
+	c, err := New([]string{dir}, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate a corrupt 0-byte file; OpenHit must treat it as a miss.
+	rel := "pkg/-/empty-1.0.0.tgz"
+	if err := os.MkdirAll(filepath.Join(dir, "pkg/-"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, rel), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/pkg/-/empty-1.0.0.tgz", nil)
+	if hit, ok := c.OpenHit(req); ok || hit != nil {
+		t.Fatal("expected 0-byte cache file to be skipped as miss")
+	}
+
+	// Multi-valued or negative Content-Length must fail closed and refuse caching.
+	for _, tc := range []struct {
+		name string
+		path string
+		cls  []string
+	}{
+		{"multi CL", "/pkg/-/multi-1.0.0.tgz", []string{"4", "4"}},
+		{"negative CL", "/pkg/-/neg-1.0.0.tgz", []string{"-1"}},
+		{"malformed CL", "/pkg/-/bad-1.0.0.tgz", []string{"abc"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			ww, fin := c.Capture(rec, r)
+			for _, v := range tc.cls {
+				ww.Header().Add("Content-Length", v)
+			}
+			ww.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(ww, "body")
+			fin(true)
+			k, _ := cacheRelPath(tc.path, "")
+			if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(k))); !os.IsNotExist(err) {
+				t.Errorf("%s should not be cached, got err=%v", tc.name, err)
+			}
+		})
+	}
+}

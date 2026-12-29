@@ -74,21 +74,30 @@ func runStart() {
 	}
 
 	srv := httpserver.New(cfg, router)
+	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.Start(); err != nil {
-			log.Fatalf("http server: %v", err)
-		}
+		errCh <- srv.Start()
 	}()
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
-	<-quit
+	defer signal.Stop(quit)
 
-	log.Println("shutting down...")
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	if err := srv.Shutdown(ctx); err != nil {
-		log.Printf("shutdown: %v", err)
+	select {
+	case err := <-errCh:
+		if err != nil {
+			log.Fatalf("http server: %v", err)
+		}
+	case <-quit:
+		log.Println("shutting down...")
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			log.Printf("shutdown: %v", err)
+		}
+		if err := <-errCh; err != nil {
+			log.Printf("http server: %v", err)
+		}
 	}
 }
 
@@ -124,12 +133,13 @@ func checkUpstreams(cfg *config.Config, timeout time.Duration) (int, error) {
 
 	var failed int
 	for _, u := range upstreams {
+		safeBase := u.BaseURL().Redacted()
 		if err := u.Check(timeout); err != nil {
-			log.Printf("[FAIL] upstream %q (%s): %v", u.Name(), u.BaseURL().String(), err)
+			log.Printf("[FAIL] upstream %q (%s): %v", u.Name(), safeBase, err)
 			failed++
 			continue
 		}
-		log.Printf("[ OK ] upstream %q (%s)", u.Name(), u.BaseURL().String())
+		log.Printf("[ OK ] upstream %q (%s)", u.Name(), safeBase)
 	}
 	return failed, nil
 }
@@ -311,5 +321,8 @@ func loadEnv(path string) {
 			value = value[1 : len(value)-1]
 		}
 		os.Setenv(key, value)
+	}
+	if err := s.Err(); err != nil {
+		log.Printf("load %s: %v", path, err)
 	}
 }

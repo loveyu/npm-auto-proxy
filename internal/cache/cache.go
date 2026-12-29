@@ -141,7 +141,7 @@ func (c *Cache) OpenHit(req *http.Request) (*Hit, bool) {
 			continue
 		}
 		fi, err := f.Stat()
-		if err != nil || fi.IsDir() {
+		if err != nil || fi.IsDir() || fi.Size() == 0 {
 			_ = f.Close()
 			continue
 		}

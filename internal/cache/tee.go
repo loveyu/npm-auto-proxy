@@ -144,13 +144,20 @@ func (t *teeResponseWriter) cacheableResponse() bool {
 // caching a tarball whose upstream stream was cut mid-download — Forward still
 // returns true in that case because the status was already committed.
 func (t *teeResponseWriter) truncated() bool {
-	cl := t.ResponseWriter.Header().Get("Content-Length")
+	vals := t.ResponseWriter.Header().Values("Content-Length")
+	if len(vals) == 0 {
+		return false
+	}
+	if len(vals) > 1 {
+		return true // ambiguous multi-valued Content-Length: refuse to cache
+	}
+	cl := strings.TrimSpace(vals[0])
 	if cl == "" {
 		return false
 	}
 	want, err := strconv.ParseInt(cl, 10, 64)
-	if err != nil {
-		return false
+	if err != nil || want < 0 {
+		return true // malformed Content-Length: fail closed
 	}
 	return t.written != want
 }
