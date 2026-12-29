@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strings"
 	"time"
@@ -41,19 +42,20 @@ type Upstream struct {
 }
 
 // NewUpstream builds the upstream runtime, including its transport and clients.
-// dlTimeout applies to the forward (download) client; 0 means unlimited.
+// dlTimeout applies to the forward (download) client (0 means unlimited);
+// respHeaderTimeout bounds waiting for upstream response headers (0 means unlimited).
 // rewriteEnabled/rewriteExternal control metadata tarball URL rewriting (shared
 // across all upstreams since the rewrite target is this proxy, not the upstream).
-func NewUpstream(cfg *config.Upstream, dlTimeout time.Duration, rewriteEnabled bool, rewriteExternal string) (*Upstream, error) {
+func NewUpstream(cfg *config.Upstream, dlTimeout, respHeaderTimeout time.Duration, rewriteEnabled bool, rewriteExternal string) (*Upstream, error) {
 	base, err := url.Parse(cfg.URL)
 	if err != nil {
 		return nil, fmt.Errorf("parse url: %w", err)
 	}
-	if base.Scheme == "" || base.Host == "" {
+	if (base.Scheme != "http" && base.Scheme != "https") || base.Host == "" {
 		return nil, fmt.Errorf("invalid upstream url %q", cfg.URL)
 	}
 
-	tr, err := buildTransport(cfg)
+	tr, err := buildTransport(cfg, base.Hostname(), respHeaderTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -104,11 +106,19 @@ func (u *Upstream) Check(timeout time.Duration) error {
 }
 
 // Head issues a non-following HEAD against the upstream for the given relative
-// path and returns the HTTP status (and/or an error).
-func (u *Upstream) Head(ctx context.Context, path string) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u.targetURL(path), nil)
+// path (preserving raw path encoding and query string) and returns the HTTP
+// status (and/or an error).
+func (u *Upstream) Head(ctx context.Context, path, rawPath, rawQuery string) (int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, "", nil)
 	if err != nil {
 		return 0, err
+	}
+	req.URL = &url.URL{
+		Scheme:   u.base.Scheme,
+		Host:     u.base.Host,
+		Path:     joinPath(u.base.Path, path),
+		RawPath:  joinRawPath(u.base.Path, rawPath),
+		RawQuery: rawQuery,
 	}
 	req.Host = u.base.Host
 	resp, err := u.headClient.Do(req)
@@ -121,24 +131,24 @@ func (u *Upstream) Head(ctx context.Context, path string) (int, error) {
 }
 
 // Forward streams the request body to the upstream and the upstream response to
-// the client. It returns (committed, status):
-//   - committed=true, status<400: a successful response was written to w.
-//   - committed=false, status==0: a connection/protocol error occurred and
-//     nothing was written; the caller should fall back to another upstream.
-//   - committed=false, status>=400: the upstream returned a definitive HTTP
-//     status and nothing was written; the caller may still fall back (a mirror
-//     might have the resource), but if every candidate is also definitive it
-//     should relay this status via Relay rather than synthesize a 502.
+// the client. It returns (committed, complete, status):
+//   - committed=true, complete=true, status<400: full successful response written to w
+//     (safe for callers to commit to permanent cache).
+//   - committed=true, complete=false: headers/partial body or relayed error written to w
+//     (cannot fall back, and callers MUST NOT commit staged cache bytes).
+//   - committed=false, status==0: connection/protocol error, zero bytes written.
+//   - committed=false, status>=400 (only when relayErrors is false): upstream gave a
+//     definitive HTTP error, zero bytes written so the caller may try another upstream.
 //
-// The "committed=false ⟹ zero bytes written" invariant is preserved so the
-// fallback chain never emits a partial response.
-func (u *Upstream) Forward(ctx context.Context, w http.ResponseWriter, inReq *http.Request, path string) (committed bool, status int) {
+// When relayErrors is true (single-candidate GET), definitive >=400 responses are
+// streamed directly on the first request without a second Relay round-trip.
+func (u *Upstream) Forward(ctx context.Context, w http.ResponseWriter, inReq *http.Request, path, rawPath string, relayErrors bool) (committed bool, complete bool, status int) {
 	outReq := inReq.Clone(ctx)
 	outReq.URL.Scheme = u.base.Scheme
 	outReq.URL.Host = u.base.Host
 	outReq.Host = u.base.Host
 	outReq.URL.Path = joinPath(u.base.Path, path)
-	outReq.URL.RawPath = ""
+	outReq.URL.RawPath = joinRawPath(u.base.Path, rawPath)
 	outReq.RequestURI = ""
 	dropHopByHop(outReq.Header)
 
@@ -156,13 +166,23 @@ func (u *Upstream) Forward(ctx context.Context, w http.ResponseWriter, inReq *ht
 	resp, err := u.forwardClient.Do(outReq)
 	if err != nil {
 		log.Printf("download [%s %s -> %s]: %v", inReq.Method, inReq.URL.Path, u.Name(), err)
-		return false, 0
+		return false, false, 0
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode >= 400 {
 		log.Printf("download [%s %s -> %s]: upstream returned HTTP %d", inReq.Method, inReq.URL.Path, u.Name(), resp.StatusCode)
-		return false, resp.StatusCode
+		if !relayErrors {
+			// Bounded drain so HTTP/1.1 keep-alive connections return to the pool.
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			return false, false, resp.StatusCode
+		}
+		copyResponseHeaders(w.Header(), resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		if n, err := io.Copy(w, resp.Body); err != nil && !isCompletedCancel(err, n, resp.ContentLength) {
+			log.Printf("download [%s %s -> %s]: error body stream interrupted: %v", inReq.Method, inReq.URL.Path, u.Name(), err)
+		}
+		return true, false, resp.StatusCode
 	}
 
 	// Package metadata: buffer and rewrite dist.tarball URLs so downstream
@@ -170,36 +190,36 @@ func (u *Upstream) Forward(ctx context.Context, w http.ResponseWriter, inReq *ht
 	// stream through untouched.
 	if rewriteMetadata {
 		if u.serveRewrittenMetadata(w, inReq, resp) {
-			return true, resp.StatusCode
+			return true, false, resp.StatusCode
 		}
-		return false, 0
+		return false, false, 0
 	}
 
-	copyHeaders(w.Header(), resp.Header)
+	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	if n, err := io.Copy(w, resp.Body); err != nil && !isCompletedCancel(err, n, resp.ContentLength) {
+	n, err := io.Copy(w, resp.Body)
+	complete = err == nil || isCompletedCancel(err, n, resp.ContentLength)
+	if !complete {
 		log.Printf("download [%s %s -> %s]: stream interrupted: %v", inReq.Method, inReq.URL.Path, u.Name(), err)
 	}
-	return true, resp.StatusCode
+	return true, complete, resp.StatusCode
 }
 
 // Relay fetches the resource from the upstream and streams the response to w
 // verbatim — status code, headers, and body — regardless of the status code. It
-// is the terminal fallback used when no candidate committed a successful
-// (2xx/3xx) response but at least one returned a definitive HTTP status:
-// relaying the real 4xx/5xx (e.g. a 404 "no attestations") is more useful to the
-// client than a synthetic 502. It writes to the original ResponseWriter (not the
-// cache tee) so error responses are never cached, and performs no metadata
-// rewriting (definitive non-2xx answers are never package metadata). Returns the
-// status code written, or 0 on a transport error (nothing written, letting the
-// caller fall back to 502).
-func (u *Upstream) Relay(ctx context.Context, w http.ResponseWriter, inReq *http.Request, path string) int {
+// is used both for non-GET requests (no fallback chain) and as the terminal
+// fallback when no GET candidate committed a 2xx/3xx response but at least one
+// returned a definitive HTTP status. It writes to the original ResponseWriter
+// (not the cache tee) so error responses are never cached. Returns the status
+// code written, or 0 on a transport error (nothing written, letting the caller
+// fall back to 502).
+func (u *Upstream) Relay(ctx context.Context, w http.ResponseWriter, inReq *http.Request, path, rawPath string) int {
 	outReq := inReq.Clone(ctx)
 	outReq.URL.Scheme = u.base.Scheme
 	outReq.URL.Host = u.base.Host
 	outReq.Host = u.base.Host
 	outReq.URL.Path = joinPath(u.base.Path, path)
-	outReq.URL.RawPath = ""
+	outReq.URL.RawPath = joinRawPath(u.base.Path, rawPath)
 	outReq.RequestURI = ""
 	dropHopByHop(outReq.Header)
 
@@ -209,7 +229,7 @@ func (u *Upstream) Relay(ctx context.Context, w http.ResponseWriter, inReq *http
 		return 0
 	}
 	defer resp.Body.Close()
-	copyHeaders(w.Header(), resp.Header)
+	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	if n, err := io.Copy(w, resp.Body); err != nil && !isCompletedCancel(err, n, resp.ContentLength) {
 		log.Printf("relay [%s %s -> %s]: stream interrupted: %v", inReq.Method, inReq.URL.Path, u.Name(), err)
@@ -217,51 +237,59 @@ func (u *Upstream) Relay(ctx context.Context, w http.ResponseWriter, inReq *http
 	return resp.StatusCode
 }
 
-// serveRewrittenMetadata buffers a metadata response, rewrites its tarball URLs
-// to point back at this proxy, then writes it. Called only after the upstream
-// returned status < 400. Conditional requests are honored: a 304 from the
-// upstream is forwarded with its validator headers and no body so downstream
-// clients (Verdaccio) reuse their cached manifest instead of re-downloading it.
-// On a 200 the upstream's ETag/Last-Modified are preserved — rewriting is
-// deterministic, so the upstream validators remain valid for the rewritten
-// bytes and later If-None-Match requests yield 304s. If the body is not a
-// metadata document (no parseable tarball URLs), the original bytes pass through
-// unchanged. A read error returns false with zero bytes written so the caller
-// can fall back to another upstream.
+// serveRewrittenMetadata buffers a metadata response (up to maxMetadataBytes),
+// rewrites its tarball URLs to point back at this proxy, then writes it. Called
+// only after the upstream returned status < 400. Conditional 304 responses are
+// forwarded with validator headers and no body. Responses exceeding
+// maxMetadataBytes are streamed through verbatim without truncation. A read
+// error before committing headers returns false with zero bytes written so the
+// caller can fall back to another upstream.
 func (u *Upstream) serveRewrittenMetadata(w http.ResponseWriter, inReq *http.Request, resp *http.Response) bool {
-	// 304 Not Modified: the client's cached copy is still current (its
-	// If-None-Match/If-Modified-Since matched the upstream). Forward the status
-	// with the validator headers and no body so the downstream client reuses its
-	// cache rather than re-fetching the manifest.
 	if resp.StatusCode == http.StatusNotModified {
 		h := w.Header()
-		copyHeaders(h, resp.Header)
+		copyResponseHeaders(h, resp.Header)
 		h.Del("Content-Length")
+		if u.rewriteExternal == "" {
+			appendVary(h, "Host", "X-Forwarded-Host", "X-Forwarded-Proto")
+		}
 		w.WriteHeader(http.StatusNotModified)
 		return true
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
-	resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes+1))
 	if err != nil {
 		log.Printf("download [%s %s -> %s]: read metadata body: %v", inReq.Method, inReq.URL.Path, u.Name(), err)
 		return false
 	}
+	if int64(len(body)) > maxMetadataBytes {
+		log.Printf("download [%s %s -> %s]: metadata exceeds %d bytes, streaming without rewrite",
+			inReq.Method, inReq.URL.Path, u.Name(), maxMetadataBytes)
+		h := w.Header()
+		copyResponseHeaders(h, resp.Header)
+		w.WriteHeader(resp.StatusCode)
+		if _, werr := w.Write(body); werr != nil {
+			log.Printf("download [%s %s -> %s]: write oversized metadata prefix: %v", inReq.Method, inReq.URL.Path, u.Name(), werr)
+			return true
+		}
+		if n, cerr := io.Copy(w, resp.Body); cerr != nil && !isCompletedCancel(cerr, int64(len(body))+n, resp.ContentLength) {
+			log.Printf("download [%s %s -> %s]: stream oversized metadata interrupted: %v", inReq.Method, inReq.URL.Path, u.Name(), cerr)
+		}
+		return true
+	}
+
 	rewritten := rewriteTarballs(body, rewriteBaseURL(inReq, u.rewriteExternal))
 	out := body
 	if rewritten != nil {
 		out = rewritten
 	}
 	h := w.Header()
-	copyHeaders(h, resp.Header)
+	copyResponseHeaders(h, resp.Header)
 	h.Del("Content-Length") // body length may have changed; let Go recompute / chunk
 	if rewritten != nil {
-		// Keep the upstream ETag/Last-Modified (already copied above) so
-		// downstream clients can make conditional requests and get 304s.
-		// Rewriting is a deterministic function of the upstream body, so an
-		// unchanged upstream document maps to an unchanged rewritten body and
-		// the upstream validators stay valid for the rewritten bytes.
 		h.Set("Content-Type", "application/json; charset=utf-8")
+		if u.rewriteExternal == "" {
+			appendVary(h, "Host", "X-Forwarded-Host", "X-Forwarded-Proto")
+		}
 	}
 	w.WriteHeader(resp.StatusCode)
 	if _, err := w.Write(out); err != nil {
@@ -270,12 +298,7 @@ func (u *Upstream) serveRewrittenMetadata(w http.ResponseWriter, inReq *http.Req
 	return true
 }
 
-// targetURL builds the absolute upstream URL for a relative request path.
-func (u *Upstream) targetURL(path string) string {
-	return u.base.Scheme + "://" + u.base.Host + joinPath(u.base.Path, path)
-}
-
-func buildTransport(cfg *config.Upstream) (*http.Transport, error) {
+func buildTransport(cfg *config.Upstream, targetHost string, respHeaderTimeout time.Duration) (*http.Transport, error) {
 	maxIdle := cfg.MaxIdleConns
 	if maxIdle <= 0 {
 		maxIdle = 100
@@ -285,50 +308,52 @@ func buildTransport(cfg *config.Upstream) (*http.Transport, error) {
 		perHost = 32
 	}
 
+	dialer := &net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+
 	tr := &http.Transport{
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          maxIdle,
 		MaxIdleConnsPerHost:   perHost,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: respHeaderTimeout,
 		ExpectContinueTimeout: 1 * time.Second,
-		DialContext: (&net.Dialer{
-			Timeout:   10 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		DialContext:           dialer.DialContext,
 	}
 	if cfg.InsecureSkipVerify {
 		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
 	}
 
-	// Pin the dial to a fixed IP (keeping the Host header / TLS SNI). Applied
-	// before proxy wiring so a proxy (if enabled) takes precedence.
-	if cfg.Resolve != "" {
-		applyResolve(tr, cfg.Resolve)
-	}
-
+	// Proxy takes precedence over fixed-IP resolve so an HTTP/HTTPS proxy is
+	// dialed at its own address rather than hijacked by resolve.
 	if cfg.Proxy.Enabled && cfg.Proxy.URL != "" {
-		if err := applyProxy(tr, cfg.Proxy.URL); err != nil {
+		if err := applyProxy(tr, cfg.Proxy.URL, dialer); err != nil {
 			return nil, fmt.Errorf("proxy: %w", err)
 		}
 		log.Printf("upstream %q: proxy enabled (%s)", cfg.Name, schemeOf(cfg.Proxy.URL))
+	} else if cfg.Resolve != "" {
+		applyResolve(tr, targetHost, cfg.Resolve)
 	}
 	return tr, nil
 }
 
-// applyResolve wraps the transport's DialContext so the upstream host is always
-// dialed at the given IP, while the original Host header and TLS SNI are kept.
-func applyResolve(tr *http.Transport, ip string) {
+// applyResolve wraps the transport's DialContext so connections to targetHost
+// are dialed at ip (keeping Host/TLS SNI), while redirects to external hosts
+// (e.g. CDN/object storage) still use normal DNS.
+func applyResolve(tr *http.Transport, targetHost, ip string) {
 	base := tr.DialContext
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if _, port, err := net.SplitHostPort(addr); err == nil {
+		if host, port, err := net.SplitHostPort(addr); err == nil && strings.EqualFold(host, targetHost) {
 			addr = net.JoinHostPort(ip, port)
 		}
 		return base(ctx, network, addr)
 	}
 }
 
-func applyProxy(tr *http.Transport, proxyURL string) error {
+func applyProxy(tr *http.Transport, proxyURL string, forward *net.Dialer) error {
 	u, err := url.Parse(proxyURL)
 	if err != nil {
 		return fmt.Errorf("parse proxy url: %w", err)
@@ -340,12 +365,12 @@ func applyProxy(tr *http.Transport, proxyURL string) error {
 			pw, _ := u.User.Password()
 			auth = &proxy.Auth{User: u.User.Username(), Password: pw}
 		}
-		dialer, err := proxy.SOCKS5("tcp", u.Host, auth, proxy.Direct)
+		dialer, err := proxy.SOCKS5("tcp", u.Host, auth, forward)
 		if err != nil {
 			return fmt.Errorf("socks5: %w", err)
 		}
 		// proxy.SOCKS5 returns a dialer that also implements proxy.ContextDialer,
-		// so cancellations propagate to the SOCKS5 handshake.
+		// so cancellations and forward dial timeouts propagate to SOCKS5.
 		if cd, ok := dialer.(proxy.ContextDialer); ok {
 			tr.DialContext = cd.DialContext
 		} else {
@@ -378,8 +403,14 @@ func schemeOf(rawURL string) string {
 	return u.Scheme
 }
 
-func copyHeaders(dst, src http.Header) {
+// copyResponseHeaders copies upstream headers to dst while stripping RFC 9110
+// hop-by-hop headers (both static and those listed in Connection).
+func copyResponseHeaders(dst, src http.Header) {
+	skip := hopByHopSet(src)
 	for k, vs := range src {
+		if skip[textproto.CanonicalMIMEHeaderKey(k)] {
+			continue
+		}
 		for _, v := range vs {
 			dst.Add(k, v)
 		}
@@ -387,9 +418,35 @@ func copyHeaders(dst, src http.Header) {
 }
 
 func dropHopByHop(h http.Header) {
-	for _, k := range hopByHopHeaders {
+	for k := range hopByHopSet(h) {
 		h.Del(k)
 	}
+}
+
+func hopByHopSet(h http.Header) map[string]bool {
+	skip := make(map[string]bool, len(hopByHopHeaders)+4)
+	for _, k := range hopByHopHeaders {
+		skip[textproto.CanonicalMIMEHeaderKey(k)] = true
+	}
+	for _, connVal := range h.Values("Connection") {
+		for _, field := range strings.Split(connVal, ",") {
+			if f := strings.TrimSpace(field); f != "" {
+				skip[textproto.CanonicalMIMEHeaderKey(f)] = true
+			}
+		}
+	}
+	return skip
+}
+
+// joinRawPath joins the upstream base path with a raw escaped request path when
+// rawRest is non-empty (e.g. "/@scope%2fpkg"), returning "" when no custom
+// escaping needs to be preserved.
+func joinRawPath(basePath, rawRest string) string {
+	if rawRest == "" {
+		return ""
+	}
+	baseEsc := (&url.URL{Path: basePath}).EscapedPath()
+	return joinPath(baseEsc, rawRest)
 }
 
 // joinPath merges the upstream base path (e.g. "/v1") with the request path,

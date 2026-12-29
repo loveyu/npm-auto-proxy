@@ -55,7 +55,8 @@ strategy:
     grace: 5s           # 首个成功后，继续等待其余上游的宽限期
     retries: 2          # 整轮全部超时后的重试次数（总尝试 = retries+1）
   download:
-    timeout: 0s         # 单上游下载超时（0 = 不限）
+    timeout: 0s                 # 单上游下载超时（0 = 不限）
+    responseHeaderTimeout: 30s  # 等待上游响应头的最长时间（默认 30s，0 = 不限）
 
 upstreams:
   - name: intra
@@ -82,7 +83,7 @@ routes:
 
 rewrite:
   enabled: false        # 重写元数据里的 dist.tarball URL 指向本代理（默认关）
-  # externalUrl: http://127.0.0.1:8080      # 显式重写 base；留空则按请求动态推断
+  # externalUrl: http://127.0.0.1:8080      # 显式重写 base（生产推荐显式配置，支持带子路径如 https://host/npm）；留空则按请求动态推断
 
 cache:
   directories:                        # 可选；省略整段即关闭缓存
@@ -131,7 +132,7 @@ cache:
 - 命中即直接从磁盘流式回给客户端，**完全绕过** HEAD 竞速与上游下载，响应带 `X-Cache: HIT`。
 - 写入采用「临时文件 + 原子改名」（`<writeDir>/.tmp/` 临时区 → `os.Rename`），并发写入互不冲突；启动时自动清理上次崩溃残留的临时文件。
 - 同一路径的并发请求通过**按路径加锁去重**：首个请求下载并缓存，其余等待后命中缓存，因此同一 tarball 同时只下载一次。
-- 下载被中途截断（与声明的 `Content-Length` 不符，或客户端断开）时不写入缓存，避免缓存残缺文件。
+- 下载被中途截断（流读错、与声明的 `Content-Length` 不符，或客户端断开）、非 `200 OK`（如 `206 Partial Content`）、带 `Content-Encoding` 或 JSON 元数据响应均不写入缓存，避免污染永久缓存。
 - 缓存键即请求路径，例如 `/@scope/pkg/-/pkg-1.0.0.tgz` 存到 `<writeDir>/@scope/pkg/-/pkg-1.0.0.tgz`；含查询串的 URL 会附加短哈希以避免碰撞。
 
 ## 命令

@@ -27,6 +27,8 @@ func TestRewriteBaseURL(t *testing.T) {
 		{"direct request uses Host", "", "127.0.0.1:48180", "", "", "http://127.0.0.1:48180"},
 		{"forwarded proto and host", "", "127.0.0.1:48180", "https", "npm-registry.example.com", "https://npm-registry.example.com"},
 		{"forwarded host chain leftmost", "", "127.0.0.1:48180", "", "client.com, proxy.com", "http://client.com"},
+		{"reject invalid forwarded proto", "", "127.0.0.1:48180", "javascript", "", "http://127.0.0.1:48180"},
+		{"reject forged host with path", "", "127.0.0.1:48180", "", "evil.com/path", "http://127.0.0.1:48180"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -75,11 +77,16 @@ func TestRewriteTarballURL(t *testing.T) {
 		{"https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz", "http://127.0.0.1:48180/pkg/-/pkg-1.0.0.tgz"},
 		{"https://npm-registry.zuzuche.net/zzc-gopage/-/zzc-gopage-1.0.8.tgz", "http://127.0.0.1:48180/zzc-gopage/-/zzc-gopage-1.0.8.tgz"},
 		{"https://h/pkg/-/pkg-1.0.0.tgz?foo=bar", "http://127.0.0.1:48180/pkg/-/pkg-1.0.0.tgz?foo=bar"},
+		{"https://user:pass@h/pkg/-/pkg-1.0.0.tgz", "http://127.0.0.1:48180/pkg/-/pkg-1.0.0.tgz"},
 	}
 	for _, c := range cases {
 		if got := rewriteTarballURL(c.orig, base); got != c.want {
 			t.Errorf("rewriteTarballURL(%q) = %q, want %q", c.orig, got, c.want)
 		}
+	}
+	// External base URL with a sub-path prefix must be preserved.
+	if got := rewriteTarballURL("https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz", "https://proxy.example.com/npm"); got != "https://proxy.example.com/npm/pkg/-/pkg-1.0.0.tgz" {
+		t.Errorf("sub-path base rewrite = %q", got)
 	}
 	// Invalid base -> original returned unchanged.
 	if got := rewriteTarballURL("https://h/pkg/-/pkg.tgz", "://bad"); got != "https://h/pkg/-/pkg.tgz" {
@@ -342,5 +349,61 @@ func TestForwardRewriteDisabled(t *testing.T) {
 	tb := doc["versions"].(map[string]any)["1.0.0"].(map[string]any)["dist"].(map[string]any)["tarball"].(string)
 	if tb != "https://h/pkg/-/pkg-1.0.0.tgz" {
 		t.Errorf("rewrite disabled but tarball changed: %q", tb)
+	}
+}
+
+// Responses exceeding maxMetadataBytes must be streamed completely without
+// truncation rather than sending a half-read JSON document as 200 OK.
+func TestForwardOversizedMetadataStreamsWithoutTruncation(t *testing.T) {
+	origLimit := maxMetadataBytes
+	maxMetadataBytes = 64
+	t.Cleanup(func() { maxMetadataBytes = origLimit })
+
+	bigManifest := `{"name":"big","readme":"` + string(bytes.Repeat([]byte("a"), 256)) + `","versions":{"1.0.0":{"dist":{"tarball":"https://h/big/-/big-1.0.0.tgz"}}}}`
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(bigManifest)))
+		_, _ = io.WriteString(w, bigManifest)
+	}))
+	defer backend.Close()
+
+	r := newRewriteRouter(t, backend.URL, true, "http://127.0.0.1:48180")
+	req := httptest.NewRequest(http.MethodGet, "/big", nil)
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
+	}
+	if rec.Body.String() != bigManifest {
+		t.Fatalf("oversized metadata truncated: got len=%d want len=%d", rec.Body.Len(), len(bigManifest))
+	}
+}
+
+// Dynamic base derivation (no explicit externalUrl) must emit Vary headers so
+// downstream caches do not serve a response rewritten for one Host to another.
+func TestForwardDynamicRewriteSetsVaryHeader(t *testing.T) {
+	manifest := `{"name":"pkg","versions":{"1.0.0":{"dist":{"tarball":"https://registry.npmjs.org/pkg/-/pkg-1.0.0.tgz"}}}}`
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, manifest)
+	}))
+	defer backend.Close()
+
+	r := newRewriteRouter(t, backend.URL, true, "")
+	req := httptest.NewRequest(http.MethodGet, "/pkg", nil)
+	req.Host = "127.0.0.1:48180"
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+
+	vary := rec.Header().Values("Vary")
+	joined := ""
+	for _, v := range vary {
+		joined += v + ","
+	}
+	for _, want := range []string{"Host", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+		if !bytes.Contains([]byte(joined), []byte(want)) {
+			t.Errorf("Vary = %v, missing %q", vary, want)
+		}
 	}
 }

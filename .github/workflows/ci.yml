@@ -6,19 +6,26 @@ on:
       - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.24'
+          go-version: '1.26'
+          check-latest: true
           cache: true
 
       - name: Download dependencies
@@ -27,8 +34,17 @@ jobs:
       - name: Vet
         run: go vet ./...
 
-      - name: Run tests
+      - name: Run tests (Linux with race detector)
+        if: runner.os == 'Linux'
         run: go test -race ./...
+
+      - name: Run tests (Windows)
+        if: runner.os == 'Windows'
+        run: go test ./...
+
+      - name: Vulnerability check
+        if: runner.os == 'Linux'
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
 
   build:
     needs: test
@@ -54,7 +70,8 @@ jobs:
 
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.24'
+          go-version: '1.26'
+          check-latest: true
           cache: true
 
       - name: Download dependencies
@@ -81,6 +98,8 @@ jobs:
 
   release:
     needs: build
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8

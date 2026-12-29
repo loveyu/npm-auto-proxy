@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -41,10 +42,15 @@ func TestCacheRelPathSafety(t *testing.T) {
 	}{
 		{"/pkg/-/pkg-1.0.0.tgz", "", "pkg/-/pkg-1.0.0.tgz", true},
 		{"/@scope/pkg/-/pkg-1.0.0.tgz", "", "@scope/pkg/-/pkg-1.0.0.tgz", true},
-		{"/pkg/-/pkg-1.0.0.tgz", "x=1", "", true}, // query hashed -> only structure asserted below
-		{"/../etc/passwd", "", "", false},         // traversal rejected
-		{"/a/../../etc", "", "", false},           // traversal rejected
-		{"/", "", "", false},                      // empty after trim
+		{"//pkg/-/pkg-1.0.0.tgz", "", "pkg/-/pkg-1.0.0.tgz", true},      // normalized slashes
+		{"/pkg/./-/pkg-1.0.0.tgz", "", "pkg/-/pkg-1.0.0.tgz", true},     // normalized dot segment
+		{"/pkg/-/pkg-1.0.0.tgz", "x=1", "", true},                       // query hashed -> only structure asserted below
+		{"/../etc/passwd", "", "", false},                               // traversal rejected
+		{"/a/../../etc", "", "", false},                                 // traversal rejected
+		{"/\\..\\..\\secret.zip", "", "", false},                        // backslash traversal rejected (Windows)
+		{"/pkg/foo\x00.tgz", "", "", false},                             // NUL rejected
+		{"/.tmp/cap-1.tgz", "", "", false},                              // internal staging dir rejected
+		{"/", "", "", false},                                            // empty after trim
 	}
 	for _, c := range cases {
 		// For the query case the exact hash suffix depends on sha256("x=1"); only
@@ -223,3 +229,71 @@ type errWriter struct{}
 func (errWriter) Header() http.Header       { return http.Header{} }
 func (errWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 func (errWriter) WriteHeader(int)           {}
+
+func TestCaptureRejects206EncodedAndJSON(t *testing.T) {
+	dir := t.TempDir()
+	c, err := New([]string{dir}, dir, false)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		path   string
+		status int
+		header map[string]string
+		body   string
+	}{
+		{"206 partial content", "/pkg/-/a-1.0.0.tgz", http.StatusPartialContent, map[string]string{"Content-Length": "4"}, "part"},
+		{"content-encoding gzip", "/pkg/-/b-1.0.0.tgz", http.StatusOK, map[string]string{"Content-Encoding": "gzip"}, "gzbytes"},
+		{"json metadata named .zip", "/foo.zip", http.StatusOK, map[string]string{"Content-Type": "application/json; charset=utf-8"}, `{"name":"foo.zip"}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			rec := httptest.NewRecorder()
+			ww, fin := c.Capture(rec, req)
+			for k, v := range tc.header {
+				ww.Header().Set(k, v)
+			}
+			ww.WriteHeader(tc.status)
+			_, _ = io.WriteString(ww, tc.body)
+			fin(true)
+
+			rel, _ := cacheRelPath(tc.path, "")
+			if _, err := os.Stat(filepath.Join(dir, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+				t.Errorf("%s should not be cached, got stat err=%v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestAcquireReadOnlyNoLockAndCancelableWait(t *testing.T) {
+	// Read-only cache must not acquire a lock.
+	ro, err := New([]string{t.TempDir()}, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/pkg/-/pkg-1.0.0.tgz", nil)
+	if rel, ok := ro.Acquire(context.Background(), req); rel != nil || !ok {
+		t.Fatalf("read-only Acquire = (non-nil=%v, %v), want (false, true)", rel != nil, ok)
+	}
+
+	// Write cache: a waiting follower must exit immediately when its ctx cancels.
+	rw, err := New([]string{t.TempDir()}, t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release1, ok := rw.Acquire(context.Background(), req)
+	if !ok || release1 == nil {
+		t.Fatal("first Acquire should succeed")
+	}
+	defer release1()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if rel2, ok2 := rw.Acquire(ctx, req); ok2 || rel2 != nil {
+		t.Fatalf("canceled Acquire = (non-nil=%v, %v), want (false, false)", rel2 != nil, ok2)
+	}
+}

@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"npm-auto-proxy/internal/config"
 )
@@ -179,4 +181,198 @@ func TestCacheConcurrentSamePathSingleDownload(t *testing.T) {
 	if got := atomic.LoadInt32(&downloads); got != 1 {
 		t.Errorf("downloads = %d, want 1 (per-path lock should dedup concurrent identical requests); %s", got, fmt.Sprintf("N=%d", N))
 	}
+}
+
+// A chunked upstream stream (no Content-Length) that drops mid-transfer must
+// never be committed to permanent cache.
+func TestCacheDoesNotCommitTruncatedChunkedStream(t *testing.T) {
+	var attempts int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := atomic.AddInt32(&attempts, 1)
+		if n == 1 {
+			// Write chunked header + partial chunk, then abruptly close TCP without final 0-chunk.
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				t.Error("hijacker not supported")
+				return
+			}
+			conn, buf, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/octet-stream\r\n\r\n5\r\nhello\r\n")
+			_ = buf.Flush()
+			_ = conn.Close()
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write([]byte("full-tarball-body"))
+	}))
+	defer backend.Close()
+
+	writeDir := t.TempDir()
+	r := newCacheRouter(t, backend.URL, nil, writeDir)
+
+	_ = doGetRec(r, "/pkg/-/chunked-1.0.0.tgz")
+	if _, err := os.Stat(filepath.Join(writeDir, "pkg/-/chunked-1.0.0.tgz")); !os.IsNotExist(err) {
+		t.Fatalf("truncated chunked stream was mistakenly cached: err=%v", err)
+	}
+
+	// Second request hits upstream again and caches the complete body.
+	rec2 := doGetRec(r, "/pkg/-/chunked-1.0.0.tgz")
+	if rec2.Code != http.StatusOK || rec2.Body.String() != "full-tarball-body" {
+		t.Fatalf("second GET: code=%d body=%q", rec2.Code, rec2.Body.String())
+	}
+	if atomic.LoadInt32(&attempts) != 2 {
+		t.Errorf("attempts = %d, want 2", atomic.LoadInt32(&attempts))
+	}
+}
+
+// A Range request returning 206 Partial Content must not poison the permanent
+// cache for subsequent full GETs.
+func TestCacheDoesNotPoisonOn206PartialContent(t *testing.T) {
+	fullBody := "0123456789abcdef"
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			w.Header().Set("Content-Length", "4")
+			w.Header().Set("Content-Range", "bytes 0-3/16")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte(fullBody[:4]))
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(fullBody)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(fullBody))
+	}))
+	defer backend.Close()
+
+	writeDir := t.TempDir()
+	r := newCacheRouter(t, backend.URL, nil, writeDir)
+
+	reqRange := httptest.NewRequest(http.MethodGet, "/pkg/-/ranged-1.0.0.tgz", nil)
+	reqRange.Header.Set("Range", "bytes=0-3")
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, reqRange)
+	if rec1.Code != http.StatusPartialContent || rec1.Body.String() != "0123" {
+		t.Fatalf("range GET: code=%d body=%q", rec1.Code, rec1.Body.String())
+	}
+
+	// Next full GET must receive the full tarball, not the 4-byte fragment.
+	rec2 := doGetRec(r, "/pkg/-/ranged-1.0.0.tgz")
+	if rec2.Code != http.StatusOK || rec2.Body.String() != fullBody {
+		t.Fatalf("full GET after 206: code=%d body=%q, want %q", rec2.Code, rec2.Body.String(), fullBody)
+	}
+}
+
+// blockingResponseWriter pauses inside Write until unblock is closed, simulating
+// a slow client reading a cached tarball.
+type blockingResponseWriter struct {
+	*httptest.ResponseRecorder
+	started chan struct{}
+	once    sync.Once
+	unblock chan struct{}
+}
+
+func (b *blockingResponseWriter) Write(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.unblock
+	return b.ResponseRecorder.Write(p)
+}
+
+// Slow follower streaming from cache must not hold the per-path lock and block
+// other followers from streaming the cached tarball concurrently.
+func TestCacheFollowersStreamInParallelWithoutBlockingOnSlowClient(t *testing.T) {
+	leaderProceed := make(chan struct{})
+	leaderInUpstream := make(chan struct{})
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(leaderInUpstream)
+		<-leaderProceed
+		w.Header().Set("Content-Length", "11")
+		_, _ = w.Write([]byte("cached-data"))
+	}))
+	defer backend.Close()
+
+	r := newCacheRouter(t, backend.URL, nil, t.TempDir())
+
+	// Start leader download and wait until it holds the per-path lock.
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		_ = doGetRec(r, "/pkg/-/par-1.0.0.tgz")
+	}()
+	<-leaderInUpstream
+
+	// Enqueue two followers: one slow writer and one fast writer.
+	slowW := &blockingResponseWriter{
+		ResponseRecorder: httptest.NewRecorder(),
+		started:          make(chan struct{}),
+		unblock:          make(chan struct{}),
+	}
+	slowDone := make(chan struct{})
+	go func() {
+		defer close(slowDone)
+		r.ServeHTTP(slowW, httptest.NewRequest(http.MethodGet, "/pkg/-/par-1.0.0.tgz", nil))
+	}()
+
+	fastDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		fastDone <- doGetRec(r, "/pkg/-/par-1.0.0.tgz")
+	}()
+
+	// Give followers a brief moment to enter Acquire, then let leader finish.
+	time.Sleep(30 * time.Millisecond)
+	close(leaderProceed)
+	<-leaderDone
+
+	// Fast follower must finish even while slowW is still blocked in Write.
+	select {
+	case rec := <-fastDone:
+		if rec.Code != http.StatusOK || rec.Body.String() != "cached-data" {
+			t.Fatalf("fast follower: code=%d body=%q", rec.Code, rec.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		close(slowW.unblock)
+		t.Fatal("fast follower was blocked by slow follower holding cache lock")
+	}
+
+	close(slowW.unblock)
+	<-slowDone
+}
+
+// Read-only cache miss must not serialize concurrent downloads of the same path.
+func TestCacheReadOnlyMissRunsConcurrently(t *testing.T) {
+	bothEntered := make(chan struct{})
+	var inFlight int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if atomic.AddInt32(&inFlight, 1) == 2 {
+			close(bothEntered)
+		}
+		select {
+		case <-bothEntered:
+		case <-time.After(2 * time.Second):
+		}
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer backend.Close()
+
+	r := newCacheRouter(t, backend.URL, []string{t.TempDir()}, "")
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			req := httptest.NewRequest(http.MethodGet, "/pkg/-/ro-1.0.0.tgz", nil).WithContext(ctx)
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+		}()
+	}
+	select {
+	case <-bothEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("read-only cache serialized concurrent upstream downloads")
+	}
+	wg.Wait()
 }

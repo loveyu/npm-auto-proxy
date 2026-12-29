@@ -3,6 +3,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -48,7 +49,8 @@ type HeadConfig struct {
 
 // DownloadConfig controls the actual content download.
 type DownloadConfig struct {
-	Timeout string `yaml:"timeout"` // Per-upstream download timeout (0 = unlimited, recommended for streaming).
+	Timeout               string `yaml:"timeout"`               // Per-upstream download timeout (0 = unlimited, recommended for streaming).
+	ResponseHeaderTimeout string `yaml:"responseHeaderTimeout"` // Max wait for upstream response headers (0 = unlimited; default 30s).
 }
 
 // Upstream defines a single backend registry that requests can be forwarded to.
@@ -129,7 +131,10 @@ func Load(path string) (*Config, error) {
 				Grace:        "5s",
 				Retries:      2,
 			},
-			Download: DownloadConfig{Timeout: "0s"},
+			Download: DownloadConfig{
+				Timeout:               "0s",
+				ResponseHeaderTimeout: "30s",
+			},
 		},
 	}
 	if err := yaml.Unmarshal(data, cfg); err != nil {
@@ -194,10 +199,27 @@ func (c *Config) normalizeRoutes() {
 }
 
 func (c *Config) validate() error {
+	durations := []struct {
+		field string
+		raw   string
+	}{
+		{"http.readTimeout", c.HTTP.ReadTimeout},
+		{"http.readHeaderTimeout", c.HTTP.ReadHeaderTimeout},
+		{"http.writeTimeout", c.HTTP.WriteTimeout},
+		{"http.idleTimeout", c.HTTP.IdleTimeout},
+		{"strategy.head.firstTimeout", c.Strategy.Head.FirstTimeout},
+		{"strategy.head.grace", c.Strategy.Head.Grace},
+		{"strategy.download.timeout", c.Strategy.Download.Timeout},
+		{"strategy.download.responseHeaderTimeout", c.Strategy.Download.ResponseHeaderTimeout},
+	}
+	for _, item := range durations {
+		if err := validateDuration(item.field, item.raw); err != nil {
+			return err
+		}
+	}
 	if c.Rewrite.Enabled && c.Rewrite.ExternalURL != "" {
-		u, err := url.Parse(c.Rewrite.ExternalURL)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return fmt.Errorf("rewrite.externalUrl %q: must be an absolute URL like http://host:port", c.Rewrite.ExternalURL)
+		if err := validateHTTPURL("rewrite.externalUrl", c.Rewrite.ExternalURL); err != nil {
+			return err
 		}
 	}
 	// Cache directories: each needs a path and a valid type; at most one writer.
@@ -235,8 +257,22 @@ func (c *Config) validate() error {
 		if u.URL == "" {
 			return fmt.Errorf("upstream %q: url is required", u.Name)
 		}
-		if u.Proxy.Enabled && u.Proxy.URL == "" {
-			return fmt.Errorf("upstream %q: proxy is enabled but proxy.url is empty", u.Name)
+		if err := validateHTTPURL(fmt.Sprintf("upstream %q url", u.Name), u.URL); err != nil {
+			return err
+		}
+		if u.Resolve != "" && net.ParseIP(u.Resolve) == nil {
+			return fmt.Errorf("upstream %q: resolve %q is not a valid IP address", u.Name, u.Resolve)
+		}
+		if err := validateDuration(fmt.Sprintf("upstream %q timeout", u.Name), u.Timeout); err != nil {
+			return err
+		}
+		if u.Proxy.Enabled {
+			if u.Proxy.URL == "" {
+				return fmt.Errorf("upstream %q: proxy is enabled but proxy.url is empty", u.Name)
+			}
+			if err := validateProxyURL(fmt.Sprintf("upstream %q proxy.url", u.Name), u.Proxy.URL); err != nil {
+				return err
+			}
 		}
 	}
 	if len(c.Routes) == 0 {
@@ -260,6 +296,41 @@ func (c *Config) validate() error {
 		}
 	}
 	return nil
+}
+
+func validateDuration(field, raw string) error {
+	if raw == "" {
+		return nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return fmt.Errorf("%s %q: invalid duration: %w", field, raw, err)
+	}
+	if d < 0 {
+		return fmt.Errorf("%s %q: duration must not be negative", field, raw)
+	}
+	return nil
+}
+
+func validateHTTPURL(field, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("%s %q: must be an absolute http/https URL", field, raw)
+	}
+	return nil
+}
+
+func validateProxyURL(field, raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("%s: invalid proxy url", field)
+	}
+	switch u.Scheme {
+	case "http", "https", "socks5", "socks5h":
+		return nil
+	default:
+		return fmt.Errorf("%s: unsupported proxy scheme %q (use http, https, socks5 or socks5h)", field, u.Scheme)
+	}
 }
 
 // UpstreamByName returns the upstream with the given name, or nil.
@@ -336,6 +407,11 @@ func (c *Config) HeadRetries() int { return c.Strategy.Head.Retries }
 // DownloadTimeoutDur is the per-upstream download timeout (0 = unlimited).
 func (c *Config) DownloadTimeoutDur() time.Duration {
 	return parseDurationDefault(c.Strategy.Download.Timeout, 0)
+}
+
+// ResponseHeaderTimeoutDur is the max wait for upstream response headers (0 = unlimited).
+func (c *Config) ResponseHeaderTimeoutDur() time.Duration {
+	return parseDurationDefault(c.Strategy.Download.ResponseHeaderTimeout, 30*time.Second)
 }
 
 func sortRoutesLongestFirst(routes []Route) {

@@ -3,12 +3,16 @@ package main
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"sort"
 	"strings"
 	"syscall"
 	"time"
@@ -16,6 +20,11 @@ import (
 	"npm-auto-proxy/internal/config"
 	"npm-auto-proxy/internal/httpserver"
 	"npm-auto-proxy/internal/proxy"
+)
+
+const (
+	maxConfigBytes        = 4 << 20 // 4 MiB safety limit for download-config
+	downloadConfigTimeout = 30 * time.Second
 )
 
 var version = "dev"
@@ -90,24 +99,39 @@ func runCheck() {
 		log.Fatalf("load config: %v", err)
 	}
 
-	router, err := proxy.NewRouter(cfg)
+	failed, err := checkUpstreams(cfg, 10*time.Second)
 	if err != nil {
-		log.Fatalf("build router: %v", err)
+		log.Fatalf("check upstreams: %v", err)
 	}
+	if failed > 0 {
+		os.Exit(1)
+	}
+}
+
+// checkUpstreams probes every configured upstream without initializing the
+// router or disk cache, so running "check" alongside a live "start" process
+// performs no disk writes and never deletes in-flight cache staging files.
+func checkUpstreams(cfg *config.Config, timeout time.Duration) (int, error) {
+	upstreams := make([]*proxy.Upstream, 0, len(cfg.Upstreams))
+	for i := range cfg.Upstreams {
+		u, err := proxy.NewUpstream(&cfg.Upstreams[i], cfg.DownloadTimeoutDur(), cfg.ResponseHeaderTimeoutDur(), false, "")
+		if err != nil {
+			return 0, fmt.Errorf("upstream %q: %w", cfg.Upstreams[i].Name, err)
+		}
+		upstreams = append(upstreams, u)
+	}
+	sort.Slice(upstreams, func(i, j int) bool { return upstreams[i].Name() < upstreams[j].Name() })
 
 	var failed int
-	for _, u := range router.Upstreams() {
-		if err := u.Check(10 * time.Second); err != nil {
+	for _, u := range upstreams {
+		if err := u.Check(timeout); err != nil {
 			log.Printf("[FAIL] upstream %q (%s): %v", u.Name(), u.BaseURL().String(), err)
 			failed++
 			continue
 		}
 		log.Printf("[ OK ] upstream %q (%s)", u.Name(), u.BaseURL().String())
 	}
-
-	if failed > 0 {
-		os.Exit(1)
-	}
+	return failed, nil
 }
 
 func runHelp() {
@@ -142,38 +166,115 @@ Cache:
 }
 
 func runDownloadConfig() {
-	url := config.RemoteConfigURL()
-	if url == "" {
+	rawURL := config.RemoteConfigURL()
+	if rawURL == "" {
 		log.Fatal("REMOTE_CONFIG_URL is not set")
 	}
 
 	cfgPath := config.ConfigPath()
-	log.Printf("downloading config from %s to %s", url, cfgPath)
+	safeURL := sanitizeURL(rawURL)
+	log.Printf("downloading config from %s to %s", safeURL, cfgPath)
 
-	resp, err := http.Get(url)
+	n, err := downloadConfig(rawURL, cfgPath)
 	if err != nil {
 		log.Fatalf("download config: %v", err)
+	}
+
+	log.Printf("config saved to %s (%d bytes)", cfgPath, n)
+}
+
+func downloadConfig(rawURL, cfgPath string) (int, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return 0, fmt.Errorf("invalid REMOTE_CONFIG_URL (must be http/https)")
+	}
+
+	client := &http.Client{Timeout: downloadConfigTimeout}
+	resp, err := client.Get(rawURL)
+	if err != nil {
+		return 0, sanitizeURLError(err, sanitizeURL(rawURL))
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		log.Fatalf("download config: HTTP %d", resp.StatusCode)
+		return 0, fmt.Errorf("HTTP %d from %s", resp.StatusCode, sanitizeURL(rawURL))
 	}
 
-	data, err := io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxConfigBytes+1))
 	if err != nil {
-		log.Fatalf("read config: %v", err)
+		return 0, fmt.Errorf("read config: %w", err)
+	}
+	if len(data) > maxConfigBytes {
+		return 0, fmt.Errorf("remote config exceeds %d byte limit", maxConfigBytes)
 	}
 
-	if err := os.WriteFile(cfgPath, data, 0644); err != nil {
-		log.Fatalf("write config: %v", err)
+	dir := filepath.Dir(cfgPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return 0, fmt.Errorf("mkdir %s: %w", dir, err)
+	}
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return 0, fmt.Errorf("create temp config: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return 0, fmt.Errorf("chmod temp config: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return 0, fmt.Errorf("write temp config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return 0, fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return 0, fmt.Errorf("close temp config: %w", err)
 	}
 
-	log.Printf("config saved to %s (%d bytes)", cfgPath, len(data))
+	// Validate the downloaded YAML before replacing the active config file.
+	if _, err := config.Load(tmpPath); err != nil {
+		return 0, fmt.Errorf("validate downloaded config: %w", err)
+	}
+	if err := os.Rename(tmpPath, cfgPath); err != nil {
+		return 0, fmt.Errorf("replace config: %w", err)
+	}
+	cleanup = false
+	return len(data), nil
 }
 
-// loadEnv reads KEY=VALUE pairs from a .env file. Existing env vars are not overwritten.
-// Lines starting with # and empty lines are skipped.
+// sanitizeURL strips userinfo and query parameters so credentials/tokens do not
+// leak into logs or error messages.
+func sanitizeURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return "<invalid-url>"
+	}
+	u.User = nil
+	u.RawQuery = ""
+	u.Fragment = ""
+	return u.String()
+}
+
+func sanitizeURLError(err error, safeURL string) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return fmt.Errorf("%s %s: %w", ue.Op, safeURL, ue.Err)
+	}
+	return err
+}
+
+// loadEnv reads KEY=VALUE pairs from a .env file. Existing env vars (including
+// explicitly empty ones) are not overwritten. Lines starting with # and empty
+// lines are skipped; UTF-8 BOM and matching surrounding quotes are stripped.
 func loadEnv(path string) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -182,8 +283,14 @@ func loadEnv(path string) {
 	defer f.Close()
 
 	s := bufio.NewScanner(f)
+	firstLine := true
 	for s.Scan() {
-		line := strings.TrimSpace(s.Text())
+		text := s.Text()
+		if firstLine {
+			text = strings.TrimPrefix(text, "\uFEFF")
+			firstLine = false
+		}
+		line := strings.TrimSpace(text)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -195,8 +302,13 @@ func loadEnv(path string) {
 		if key == "" {
 			continue
 		}
-		if os.Getenv(key) != "" {
+		if _, exists := os.LookupEnv(key); exists {
 			continue
+		}
+		value = strings.TrimSpace(value)
+		if len(value) >= 2 && ((value[0] == '"' && value[len(value)-1] == '"') ||
+			(value[0] == '\'' && value[len(value)-1] == '\'')) {
+			value = value[1 : len(value)-1]
 		}
 		os.Setenv(key, value)
 	}

@@ -40,10 +40,11 @@ type compiledRoute struct {
 // NewRouter compiles config routes and builds the per-upstream clients.
 func NewRouter(cfg *config.Config) (*Router, error) {
 	dlTimeout := cfg.DownloadTimeoutDur()
+	respHeaderTimeout := cfg.ResponseHeaderTimeoutDur()
 
 	built := make(map[string]*Upstream, len(cfg.Upstreams))
 	for i := range cfg.Upstreams {
-		u, err := NewUpstream(&cfg.Upstreams[i], dlTimeout, cfg.RewriteEnabled(), cfg.RewriteExternalURL())
+		u, err := NewUpstream(&cfg.Upstreams[i], dlTimeout, respHeaderTimeout, cfg.RewriteEnabled(), cfg.RewriteExternalURL())
 		if err != nil {
 			return nil, fmt.Errorf("upstream %q: %w", cfg.Upstreams[i].Name, err)
 		}
@@ -131,31 +132,52 @@ func (r *Router) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 // serve applies the racing/fallback strategy for this route.
 func (cr *compiledRoute) serve(w http.ResponseWriter, req *http.Request, r *Router, info *requestInfo) {
 	path := cr.strip(req.URL.Path)
+	rawPath := cr.stripRaw(req.URL.RawPath)
 	candidates := cr.upstreams
 
-	// Fast path: a cached tarball is served straight from disk, bypassing
-	// upstreams, per-path locking, and HEAD racing.
-	if req.Method == http.MethodGet && r.cache != nil && r.cache.ServeHit(w, req) {
-		info.upstream = "served by cache"
+	// Non-GET: request bodies can only be consumed once, so there is no race or
+	// fallback. Relay directly to the highest-priority candidate so real 4xx/5xx
+	// answers (e.g. 401/404/409 on publish/login/audit) reach the client verbatim.
+	if req.Method != http.MethodGet {
+		target := candidates[0]
+		if len(candidates) > 1 {
+			target = sortByPriority(candidates)[0]
+		}
+		if relayed := target.Relay(req.Context(), w, req, path, rawPath); relayed > 0 {
+			info.upstream = fmt.Sprintf("relayed %d from %s", relayed, target.Name())
+			return
+		}
+		info.upstream = "502 upstream " + target.Name() + " unreachable"
+		http.Error(w, "upstream unreachable", http.StatusBadGateway)
 		return
 	}
 
-	// Serialize per-path downloads so concurrent identical requests share a
-	// single upstream fetch: the first downloads and caches the tarball,
-	// followers wait then serve the just-cached file. Held until function return
-	// so the cached file is in place before any waiter proceeds. No-op (nil, nil)
-	// when caching is disabled or the path is not a cacheable GET.
-	mu, release := r.cache.Acquire(req)
-	if mu != nil {
-		mu.Lock()
-		defer func() {
-			mu.Unlock()
-			release()
-		}()
-		// A concurrent leader may have cached the file while we waited.
-		if r.cache.ServeHit(w, req) {
+	// Fast path: a cached tarball is served straight from disk, bypassing
+	// upstreams, per-path locking, and HEAD racing.
+	if r.cache != nil {
+		if hit, ok := r.cache.OpenHit(req); ok {
+			hit.Serve(w, req)
 			info.upstream = "served by cache"
 			return
+		}
+
+		// Serialize per-path downloads when a write directory is configured so
+		// concurrent identical requests share one upstream fetch. Followers open
+		// the freshly cached file and release the lock BEFORE streaming over the
+		// network so slow clients never block other cache hits.
+		release, acquired := r.cache.Acquire(req.Context(), req)
+		if !acquired {
+			info.upstream = "canceled waiting for cache"
+			return
+		}
+		if release != nil {
+			if hit, ok := r.cache.OpenHit(req); ok {
+				release()
+				hit.Serve(w, req)
+				info.upstream = "served by cache"
+				return
+			}
+			defer release()
 		}
 	}
 
@@ -164,91 +186,88 @@ func (cr *compiledRoute) serve(w http.ResponseWriter, req *http.Request, r *Rout
 	// overhead for metadata and other responses.
 	ww, finalize := r.captureWriter(w, req)
 
-	// Single candidate: no race needed.
+	// Single candidate GET: no race and no fallback, so definitive >=400
+	// responses are relayed in the same round-trip (relayErrors=true) without a
+	// second upstream fetch.
 	if len(candidates) == 1 {
-		committed, status := candidates[0].Forward(req.Context(), ww, req, path)
+		committed, complete, status := candidates[0].Forward(req.Context(), ww, req, path, rawPath, true)
 		if committed {
 			if finalize != nil {
-				finalize(true)
+				finalize(complete)
 			}
-			info.upstream = "served by " + candidates[0].Name()
+			if status >= 400 {
+				info.upstream = fmt.Sprintf("relayed %d from %s", status, candidates[0].Name())
+			} else {
+				info.upstream = "served by " + candidates[0].Name()
+			}
 			return
 		}
 		if finalize != nil {
 			finalize(false)
 		}
-		// No body to re-send on non-GET, so only a GET can relay a definitive
-		// upstream answer (e.g. 404) instead of a synthetic 502.
-		if status >= 400 && req.Method == http.MethodGet {
-			if relayed := candidates[0].Relay(req.Context(), w, req, path); relayed > 0 {
-				info.upstream = fmt.Sprintf("relayed %d from %s", relayed, candidates[0].Name())
-				return
-			}
+		if req.Context().Err() != nil {
+			info.upstream = "canceled"
+			return
 		}
 		info.upstream = "502 upstream " + candidates[0].Name() + " unreachable"
 		http.Error(w, "upstream unreachable", http.StatusBadGateway)
 		return
 	}
 
-	// GET benefits from a HEAD race before downloading. Healthy upstreams are
-	// tried in priority order; a download failure falls back to the next.
-	if req.Method == http.MethodGet {
-		alive := r.raceHead(req, cr)
-		r.debugf("   %s %s: head race healthy=%v", req.Method, req.URL.Path, upstreamNames(alive))
-		if len(alive) == 0 {
-			alive = sortByPriority(candidates) // race fully failed: best-effort by priority
-		}
-		// Remember the highest-priority candidate that returned a definitive HTTP
-		// status (alive is priority-sorted). If nobody commits a 2xx/3xx, relaying
-		// its real status (e.g. 404) beats a synthetic 502 — every reachable
-		// upstream agreeing on "not found" is an answer, not a gateway failure.
-		var bestDefinitive *Upstream
-		for _, u := range alive {
-			committed, status := u.Forward(req.Context(), ww, req, path)
-			if committed {
-				if finalize != nil {
-					finalize(true)
-				}
-				info.upstream = "served by " + u.Name()
-				return
-			}
-			if status >= 400 && bestDefinitive == nil {
-				bestDefinitive = u
-			}
-			r.debugf("   %s %s: upstream %q failed (status %d), falling back", req.Method, req.URL.Path, u.Name(), status)
-		}
+	// Multi-candidate GET: run a HEAD race before downloading. Healthy upstreams
+	// are tried in priority order; a download failure falls back to the next.
+	alive := r.raceHead(req, cr)
+	if req.Context().Err() != nil {
 		if finalize != nil {
 			finalize(false)
 		}
-		if bestDefinitive != nil {
-			if relayed := bestDefinitive.Relay(req.Context(), w, req, path); relayed > 0 {
-				info.upstream = fmt.Sprintf("relayed %d from %s", relayed, bestDefinitive.Name())
-				return
-			}
-		}
-		info.upstream = "502 all upstreams failed"
-		http.Error(w, "all upstreams failed", http.StatusBadGateway)
+		info.upstream = "canceled"
 		return
 	}
-
-	// Non-GET: the request body can be consumed only once, so try just the
-	// highest-priority candidate without racing or fallback. A definitive 4xx/5xx
-	// cannot be relayed either (re-sending would need the body again), so a
-	// non-2xx answer surfaces as 502 here.
-	ordered := sortByPriority(candidates)
-	committed, _ := ordered[0].Forward(req.Context(), ww, req, path)
-	if committed {
-		if finalize != nil {
-			finalize(true)
+	r.debugf("   %s %s: head race healthy=%v", req.Method, req.URL.Path, upstreamNames(alive))
+	if len(alive) == 0 {
+		alive = sortByPriority(candidates) // race found no healthy candidate: best-effort by priority
+	}
+	// Remember the highest-priority candidate that returned a definitive HTTP
+	// status (alive is priority-sorted). If nobody commits a 2xx/3xx, relaying
+	// its real status (e.g. 404) beats a synthetic 502.
+	var bestDefinitive *Upstream
+	for _, u := range alive {
+		if req.Context().Err() != nil {
+			if finalize != nil {
+				finalize(false)
+			}
+			info.upstream = "canceled"
+			return
 		}
-		info.upstream = "served by " + ordered[0].Name()
-		return
+		committed, complete, status := u.Forward(req.Context(), ww, req, path, rawPath, false)
+		if committed {
+			if finalize != nil {
+				finalize(complete)
+			}
+			info.upstream = "served by " + u.Name()
+			return
+		}
+		if status >= 400 && bestDefinitive == nil {
+			bestDefinitive = u
+		}
+		r.debugf("   %s %s: upstream %q failed (status %d), falling back", req.Method, req.URL.Path, u.Name(), status)
 	}
 	if finalize != nil {
 		finalize(false)
 	}
-	info.upstream = "502 upstream " + ordered[0].Name() + " failed"
-	http.Error(w, "upstream failed", http.StatusBadGateway)
+	if req.Context().Err() != nil {
+		info.upstream = "canceled"
+		return
+	}
+	if bestDefinitive != nil {
+		if relayed := bestDefinitive.Relay(req.Context(), w, req, path, rawPath); relayed > 0 {
+			info.upstream = fmt.Sprintf("relayed %d from %s", relayed, bestDefinitive.Name())
+			return
+		}
+	}
+	info.upstream = "502 all upstreams failed"
+	http.Error(w, "all upstreams failed", http.StatusBadGateway)
 }
 
 func (cr *compiledRoute) strip(path string) string {
@@ -258,15 +277,35 @@ func (cr *compiledRoute) strip(path string) string {
 	return strings.TrimPrefix(path, cr.prefix)
 }
 
+func (cr *compiledRoute) stripRaw(rawPath string) string {
+	if !cr.stripPrefix || rawPath == "" {
+		return rawPath
+	}
+	if strings.HasPrefix(rawPath, cr.prefix) {
+		return strings.TrimPrefix(rawPath, cr.prefix)
+	}
+	return ""
+}
+
 // raceHead concurrently probes candidates with HEAD and returns the ones that
-// reported the resource available, ordered by priority (highest first). If every
-// probe times out, the race is retried up to r.headRetries times.
+// reported the resource available, ordered by priority (highest first). Only
+// rounds that suffered timeouts, transport errors, or 5xx responses are retried
+// up to r.headRetries times; unanimous definitive 4xx responses or canceled
+// contexts exit immediately without amplifying traffic.
 func (r *Router) raceHead(req *http.Request, cr *compiledRoute) []*Upstream {
 	path := cr.strip(req.URL.Path)
+	rawPath := cr.stripRaw(req.URL.RawPath)
+	rawQuery := req.URL.RawQuery
 	for attempt := 0; attempt <= r.headRetries; attempt++ {
-		healthy := r.raceHeadOnce(req.Context(), path, cr.upstreams)
+		if req.Context().Err() != nil {
+			return nil
+		}
+		healthy, anyTransient := r.raceHeadOnce(req.Context(), path, rawPath, rawQuery, cr.upstreams)
 		if len(healthy) > 0 {
 			return sortByPriority(healthy)
+		}
+		if !anyTransient || req.Context().Err() != nil {
+			return nil
 		}
 		if attempt < r.headRetries {
 			log.Printf("head race %s: no healthy upstream after %d probes, retrying (%d/%d)",
@@ -283,16 +322,17 @@ type headResult struct {
 }
 
 // raceHeadOnce runs a single HEAD race: wait up to headFirst for the first
-// success, then up to headGrace longer for the rest. Already-arrived healthy
-// results at the deadline are included.
-func (r *Router) raceHeadOnce(parent context.Context, path string, candidates []*Upstream) []*Upstream {
+// success, then up to headGrace longer for the rest. Returns healthy upstreams
+// and whether any probe timed out or encountered a transient error (transport
+// error or 5xx) warranting a retry.
+func (r *Router) raceHeadOnce(parent context.Context, path, rawPath, rawQuery string, candidates []*Upstream) ([]*Upstream, bool) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	ch := make(chan headResult, len(candidates))
 	for _, u := range candidates {
 		go func(u *Upstream) {
-			status, err := u.Head(ctx, path)
+			status, err := u.Head(ctx, path, rawPath, rawQuery)
 			if err != nil {
 				r.debugf("   head %s %s: %v", path, u.Name(), err)
 			} else {
@@ -308,9 +348,12 @@ func (r *Router) raceHeadOnce(parent context.Context, path string, candidates []
 	var healthy []*Upstream
 	pending := len(candidates)
 	firstDone := false
+	anyTransient := false
 
 	for pending > 0 {
 		select {
+		case <-parent.Done():
+			return nil, false
 		case res := <-ch:
 			pending--
 			if res.err == nil && res.status >= 200 && res.status < 400 {
@@ -319,13 +362,15 @@ func (r *Router) raceHeadOnce(parent context.Context, path string, candidates []
 					firstDone = true
 					resetTimer(timer, r.headGrace)
 				}
+			} else if res.err != nil || res.status >= 500 {
+				anyTransient = true
 			}
 		case <-timer.C:
 			collectHealthy(ch, &healthy)
-			return healthy
+			return healthy, true
 		}
 	}
-	return healthy
+	return healthy, anyTransient
 }
 
 // sortByPriority returns a copy ordered by priority, lowest first (lower number

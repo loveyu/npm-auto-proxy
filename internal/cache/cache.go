@@ -7,12 +7,14 @@
 package cache
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	stdpath "path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -42,13 +44,40 @@ type Cache struct {
 	flights map[string]*flightEntry // per-path download-serialization state
 }
 
-// flightEntry is the per-cache-key dedup state: a mutex serializing concurrent
-// downloads of the same path, plus a reference count so the entry is removed from
-// the flights map once the last interested goroutine releases it (no unbounded
-// growth).
+// flightEntry is the per-cache-key dedup state: a 1-slot semaphore serializing
+// concurrent downloads of the same path (while allowing waiters to cancel on
+// context expiry), plus a reference count so the entry is removed from the
+// flights map once the last interested goroutine releases it.
 type flightEntry struct {
-	mu   sync.Mutex
+	sem  chan struct{}
 	refs int
+}
+
+// Hit holds an opened cached tarball file ready to stream to the client.
+// Separating open from streaming lets callers release the per-path lock before
+// copying bytes over the network so concurrent followers stream in parallel.
+type Hit struct {
+	file  *os.File
+	size  int64
+	path  string
+	debug bool
+}
+
+// Serve streams the cached file to w and closes the file handle.
+func (h *Hit) Serve(w http.ResponseWriter, req *http.Request) {
+	defer h.file.Close()
+	if h.debug {
+		log.Printf("[debug] cache HIT %s -> %s", req.URL.Path, h.path)
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(h.size, 10))
+	w.Header().Set("X-Cache", "HIT")
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.Copy(w, h.file); err != nil {
+		// Headers are already committed; the client gets a truncated body.
+		// Nothing else to do but log.
+		log.Printf("cache serve %s: write interrupted: %v", req.URL.Path, err)
+	}
 }
 
 // New builds a cache. readDirs are the directories consulted for reads (in
@@ -91,63 +120,65 @@ func (c *Cache) cleanupStaleTmp() {
 	}
 }
 
+// OpenHit looks up the requested tarball across all read directories and, on a
+// hit, returns an opened Hit ready to stream. The caller must invoke Hit.Serve
+// (or close it via Serve). Returns (nil, false) on miss or ineligible requests.
+func (c *Cache) OpenHit(req *http.Request) (*Hit, bool) {
+	if c == nil {
+		return nil, false
+	}
+	rel, ok := c.key(req)
+	if !ok {
+		return nil, false
+	}
+	for _, dir := range c.readDirs {
+		full, ok := joinUnderRoot(dir, rel)
+		if !ok {
+			continue
+		}
+		f, err := os.Open(full)
+		if err != nil {
+			continue
+		}
+		fi, err := f.Stat()
+		if err != nil || fi.IsDir() {
+			_ = f.Close()
+			continue
+		}
+		return &Hit{file: f, size: fi.Size(), path: full, debug: c.debug}, true
+	}
+	c.debugf("cache miss %s", req.URL.Path)
+	return nil, false
+}
+
 // ServeHit serves the requested tarball from cache if it is present in any read
 // directory. It returns true when a response was written (cache hit, fully
 // bypassing upstream) and false when nothing was found (caller proceeds to
 // upstream). Only GET requests for tarball-shaped paths are considered.
 func (c *Cache) ServeHit(w http.ResponseWriter, req *http.Request) bool {
-	if c == nil {
-		return false
-	}
-	rel, ok := c.key(req)
+	hit, ok := c.OpenHit(req)
 	if !ok {
 		return false
 	}
-	for _, dir := range c.readDirs {
-		path := filepath.Join(dir, rel)
-		fi, err := os.Stat(path)
-		if err != nil || fi.IsDir() {
-			continue
-		}
-		f, err := os.Open(path)
-		if err != nil {
-			continue // race with a concurrent delete/rewrite; try the next dir
-		}
-		defer f.Close()
-		c.debugf("cache HIT %s -> %s", req.URL.Path, path)
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
-		w.Header().Set("X-Cache", "HIT")
-		w.WriteHeader(http.StatusOK)
-		if _, err := io.Copy(w, f); err != nil {
-			// Headers are already committed; the client gets a truncated body.
-			// Nothing else to do but log.
-			log.Printf("cache serve %s: write interrupted: %v", req.URL.Path, err)
-		}
-		return true
-	}
-	c.debugf("cache miss %s", req.URL.Path)
-	return false
+	hit.Serve(w, req)
+	return true
 }
 
-// Acquire returns a per-path mutex and a release callback that together
-// serialize concurrent cacheable downloads of the same request path, so that at
-// most one upstream fetch runs at a time per path: the first request downloads
-// and caches the tarball; concurrent followers wait, then re-check the cache
-// (serving the just-cached file) inside their own critical section. It returns
-// (nil, nil) when caching is disabled or the request is not a cacheable GET, in
-// which case the caller proceeds without locking.
-//
-// The caller MUST Lock the returned mutex before downloading and call release
-// exactly once when finished (typically via defer). release is safe to call
-// regardless of whether the download succeeded.
-func (c *Cache) Acquire(req *http.Request) (*sync.Mutex, func()) {
-	if c == nil {
-		return nil, nil
+// Acquire waits for exclusive download ownership of a cacheable request path so
+// at most one upstream fetch runs at a time per path. It returns (nil, true)
+// when caching/writing is disabled or the request is not cacheable (proceed
+// without locking), (release, true) once ownership is acquired (caller MUST call
+// release exactly once), or (nil, false) if ctx was canceled while waiting.
+func (c *Cache) Acquire(ctx context.Context, req *http.Request) (func(), bool) {
+	if c == nil || c.writeDir == "" {
+		return nil, true
 	}
 	key, ok := c.key(req)
 	if !ok {
-		return nil, nil
+		return nil, true
+	}
+	if ctx.Err() != nil {
+		return nil, false
 	}
 	c.fmu.Lock()
 	if c.flights == nil {
@@ -155,19 +186,31 @@ func (c *Cache) Acquire(req *http.Request) (*sync.Mutex, func()) {
 	}
 	e, ok := c.flights[key]
 	if !ok {
-		e = &flightEntry{}
+		e = &flightEntry{sem: make(chan struct{}, 1)}
 		c.flights[key] = e
 	}
 	e.refs++
 	c.fmu.Unlock()
-	return &e.mu, func() {
-		c.fmu.Lock()
-		e.refs--
-		if e.refs == 0 {
-			delete(c.flights, key)
-		}
-		c.fmu.Unlock()
+
+	select {
+	case e.sem <- struct{}{}:
+		return func() {
+			<-e.sem
+			c.releaseFlight(key, e)
+		}, true
+	case <-ctx.Done():
+		c.releaseFlight(key, e)
+		return nil, false
 	}
+}
+
+func (c *Cache) releaseFlight(key string, e *flightEntry) {
+	c.fmu.Lock()
+	e.refs--
+	if e.refs == 0 && c.flights[key] == e {
+		delete(c.flights, key)
+	}
+	c.fmu.Unlock()
 }
 
 // Capture wraps w so that bytes written for a tarball download are teed into a
@@ -219,11 +262,15 @@ func isCachablePath(path string) bool {
 	return false
 }
 
-// cacheRelPath converts a request path (plus optional query) into a path safe to
-// join under a cache directory root. It rejects any ".." segment (path
-// traversal) and returns ok=false in that case. A non-empty query is folded into
-// a short hash appended to the final segment.
+// cacheRelPath converts a request path (plus optional query) into a normalized
+// slash-separated path safe to join under a cache directory root. It rejects
+// backslashes (Windows traversal), NUL bytes, any ".." segment, and the internal
+// ".tmp" staging prefix, and normalizes redundant slashes and "." segments so
+// equivalent paths share the same cache file and per-path dedup key.
 func cacheRelPath(urlPath, rawQuery string) (string, bool) {
+	if strings.ContainsAny(urlPath, "\\\x00") {
+		return "", false
+	}
 	p := urlPath
 	if !strings.HasPrefix(p, "/") {
 		p = "/" + p
@@ -233,8 +280,8 @@ func cacheRelPath(urlPath, rawQuery string) (string, bool) {
 			return "", false
 		}
 	}
-	p = strings.TrimPrefix(p, "/")
-	if p == "" {
+	p = strings.TrimPrefix(stdpath.Clean(p), "/")
+	if p == "" || p == "." || p == ".tmp" || strings.HasPrefix(p, ".tmp/") {
 		return "", false
 	}
 	if rawQuery != "" {
@@ -242,6 +289,19 @@ func cacheRelPath(urlPath, rawQuery string) (string, bool) {
 		p = p + "_" + hex.EncodeToString(sum[:8])
 	}
 	return p, true
+}
+
+// joinUnderRoot joins a normalized relative key onto root and verifies the
+// resulting path stays strictly inside root across all platforms.
+func joinUnderRoot(root, rel string) (string, bool) {
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	check, err := filepath.Rel(root, full)
+	if err != nil || check == "." || check == ".." ||
+		strings.HasPrefix(check, ".."+string(os.PathSeparator)) ||
+		filepath.IsAbs(check) {
+		return "", false
+	}
+	return full, true
 }
 
 func (c *Cache) debugf(format string, args ...any) {

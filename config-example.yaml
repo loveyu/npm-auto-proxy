@@ -17,7 +17,8 @@ strategy:
     grace: 5s           # 首个 HEAD 成功后，继续等待其余上游的宽限期；超时则忽略未到的
     retries: 2          # 整轮 HEAD 全部超时后的重试次数（总尝试 = retries + 1，默认共 3 次）
   download:
-    timeout: 0s         # 单上游下载超时（0 = 不限，大包流式推荐）
+    timeout: 0s                 # 单上游下载超时（0 = 不限，大包流式推荐）
+    responseHeaderTimeout: 30s  # 等待上游响应头的最长时间（0 = 不限，不影响已开始的流式下载）
 
 # 上游列表。priority 数值越小越优先（仅在 HEAD 探测有效/健康时）；
 # 下载时按优先级从小到大尝试，某一个失败则回退到下一个健康上游。

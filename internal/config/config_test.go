@@ -64,7 +64,14 @@ func TestLoadValidationErrors(t *testing.T) {
 		{"missing url", `upstreams: [{name: a}]`},
 		{"unknown upstream", "upstreams: [{name: a, url: https://x}]\nroutes: [{prefix: /, upstream: b}]"},
 		{"proxy without url", `upstreams: [{name: a, url: https://x, proxy: {enabled: true}}]`},
+		{"bad proxy scheme", "upstreams: [{name: a, url: https://x, proxy: {enabled: true, url: ftp://p:21}}]\nroutes: [{prefix: /, upstream: a}]"},
 		{"bad prefix", "upstreams: [{name: a, url: https://x}]\nroutes: [{prefix: foo, upstream: a}]"},
+		{"bad duration missing unit", "http: {readHeaderTimeout: \"10\"}\nupstreams: [{name: a, url: https://x}]\nroutes: [{prefix: /, upstream: a}]"},
+		{"negative duration", "strategy: {head: {firstTimeout: \"-5s\"}}\nupstreams: [{name: a, url: https://x}]\nroutes: [{prefix: /, upstream: a}]"},
+		{"bad responseHeaderTimeout", "strategy: {download: {responseHeaderTimeout: \"nope\"}}\nupstreams: [{name: a, url: https://x}]\nroutes: [{prefix: /, upstream: a}]"},
+		{"invalid resolve ip", "upstreams: [{name: a, url: https://x, resolve: \"10.0.0.1:80\"}]\nroutes: [{prefix: /, upstream: a}]"},
+		{"invalid upstream scheme", "upstreams: [{name: a, url: file:///etc/passwd}]\nroutes: [{prefix: /, upstream: a}]"},
+		{"invalid externalUrl scheme", "rewrite: {enabled: true, externalUrl: javascript://evil}\nupstreams: [{name: a, url: https://x}]\nroutes: [{prefix: /, upstream: a}]"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -73,6 +80,26 @@ func TestLoadValidationErrors(t *testing.T) {
 				t.Fatalf("expected validation error, got nil")
 			}
 		})
+	}
+}
+
+func TestResponseHeaderTimeoutDefaultAndOverride(t *testing.T) {
+	path := writeTempConfig(t, "upstreams: [{name: a, url: https://x, resolve: \"127.0.0.1\"}]\nroutes: [{prefix: /, upstream: a}]\n")
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if got := cfg.ResponseHeaderTimeoutDur(); got != 30*time.Second {
+		t.Errorf("default ResponseHeaderTimeoutDur = %v, want 30s", got)
+	}
+
+	path2 := writeTempConfig(t, "strategy: {download: {responseHeaderTimeout: 0s}}\nupstreams: [{name: a, url: https://x}]\nroutes: [{prefix: /, upstream: a}]\n")
+	cfg2, err := Load(path2)
+	if err != nil {
+		t.Fatalf("Load 0s: %v", err)
+	}
+	if got := cfg2.ResponseHeaderTimeoutDur(); got != 0 {
+		t.Errorf("override ResponseHeaderTimeoutDur = %v, want 0", got)
 	}
 }
 
